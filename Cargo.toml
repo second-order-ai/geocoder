@@ -1,0 +1,56 @@
+[package]
+name = "geocoder"
+version = "0.1.0"
+edition = "2021"
+description = "Geocode addresses via the Google Maps Geocoding API, with a local JSON cache"
+license = "MIT"
+repository = "https://github.com/second-order-ai/geocoder"
+keywords = ["geocoding", "google-maps", "addresses", "cli"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# HTTP client
+reqwest = { version = "0.12", features = ["json"] }
+
+# Serialisation
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Parquet I/O (arrow-rs)
+arrow = { version = "54", features = ["prettyprint"] }
+parquet = { version = "54", features = ["arrow"] }
+
+# CLI
+clap = { version = "4", features = ["derive", "env"] }
+
+# Environment / config
+dotenvy = "0.15"
+
+# CSV reading
+csv = "1"
+
+# Timestamps
+chrono = { version = "0.4", features = ["serde"] }
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Hashing (cache filenames)
+sha2 = "0.10"
+
+# URL encoding
+urlencoding = "2"
+
+# Async concurrency control
+futures = "0.3"
+
+# Hex encoding for SHA256 digests
+hex = "0.4"
+anyhow = "1.0.102"
+
+[dev-dependencies]
+tempfile = "3"
