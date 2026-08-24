@@ -110,13 +110,35 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// Read the input CSV and produce cleaned/deduped AddressInput records.
+/// Locate the `address_raw` column by NAME.
+///
+/// This used to be `record.get(0)` while the CLI help and README both promised
+/// an `address_raw` column. Any input with that column somewhere other than
+/// first was silently geocoded on the wrong field — wrong answers, and billed
+/// for them. Failing loudly with the headers listed is the only honest option:
+/// there is no way to detect "these strings are not addresses" downstream.
+fn address_column_index(headers: &csv::StringRecord) -> anyhow::Result<usize> {
+    headers
+        .iter()
+        .position(|h| h.trim().eq_ignore_ascii_case("address_raw"))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "input CSV has no 'address_raw' column. Found: [{}]",
+                headers.iter().collect::<Vec<_>>().join(", ")
+            )
+        })
+}
+
 fn read_and_dedup_addresses(input: &PathBuf) -> anyhow::Result<Vec<AddressInput>> {
-    let mut rdr = csv::Reader::from_path(input)?;
+    let mut rdr = csv::Reader::from_path(input).map_err(|e| {
+        anyhow::anyhow!("could not read input CSV {}: {}", input.display(), e)
+    })?;
+    let col = address_column_index(rdr.headers()?)?;
     let mut seen: HashMap<String, AddressInput> = HashMap::new();
 
     for result in rdr.records() {
         let record = result?;
-        let raw = record.get(0).unwrap_or("").to_string();
+        let raw = record.get(col).unwrap_or("").to_string();
         if raw.is_empty() {
             continue;
         }
@@ -253,4 +275,38 @@ fn cmd_extract(input: PathBuf, cache_dir: PathBuf, output: PathBuf) -> anyhow::R
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(cols: &[&str]) -> csv::StringRecord {
+        csv::StringRecord::from(cols.to_vec())
+    }
+
+    #[test]
+    fn finds_address_column_first() {
+        assert_eq!(address_column_index(&rec(&["address_raw", "id"])).unwrap(), 0);
+    }
+
+    #[test]
+    fn finds_address_column_anywhere() {
+        // The regression that motivated this: the column exists but is not
+        // first, and the old code geocoded column 0 regardless.
+        assert_eq!(address_column_index(&rec(&["id", "site", "address_raw"])).unwrap(), 2);
+    }
+
+    #[test]
+    fn header_match_ignores_case_and_padding() {
+        assert_eq!(address_column_index(&rec(&["id", " Address_Raw "])).unwrap(), 1);
+    }
+
+    #[test]
+    fn missing_address_column_errors_and_lists_headers() {
+        let err = address_column_index(&rec(&["id", "street"])).unwrap_err().to_string();
+        assert!(err.contains("no 'address_raw' column"), "{err}");
+        assert!(err.contains("id"), "must name what it did find: {err}");
+        assert!(err.contains("street"), "{err}");
+    }
 }
