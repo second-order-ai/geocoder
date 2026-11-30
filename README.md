@@ -32,8 +32,10 @@ Caches made earlier with `--country NZ` used that same key and will not hit
 now; they are not migrated.
 
 Each cached file is Google's response with one added field, `_request`, that
-records the parameters it was fetched with, for example
-`"_request": {"country": "NZ"}` (`{}` for a global search). To add a request
+records the parameters it was fetched with and when, for example
+`"_request": {"country": "NZ", "requested_at": "2026-11-30T21:46:49Z"}` (no
+`country` for a global search). `requested_at` is UTC and is not part of the
+key. To add a request
 parameter later, add a field to `RequestParams` in `src/address.rs`; the key
 and `_request` both follow.
 
@@ -43,7 +45,7 @@ file name, for people. Nothing reads it back.
 ### What is cached
 
 Only final answers: `OK` and `ZERO_RESULTS`. Any other status
-(`REQUEST_DENIED`, `INVALID_REQUEST`, `OVER_QUERY_LIMIT`, `UNKNOWN_ERROR`, a
+(`REQUEST_DENIED`, `OVER_DAILY_LIMIT`, `INVALID_REQUEST`, `OVER_QUERY_LIMIT`, `UNKNOWN_ERROR`, a
 network failure) is listed in the run summary and left uncached, so the next
 run asks again. Error files written by earlier versions are ignored, and
 fetched again, when the cache is read.
@@ -97,20 +99,32 @@ prints the same counts before it starts.
 ### Rate and memory
 
 `--qps` (default 40) caps requests started per second; Google's default limit
-is 50. `--concurrency` (default 5) caps requests in flight. The slower of the
-two wins: at 40 per second and 200 ms a request you need about 8 in flight, so
-raise `--concurrency` to reach the full rate. Retries count against the rate.
+is 50. `--concurrency` (default 10) caps requests in flight. The slower of the
+two wins: at 40 per second and 200 ms a request you need about 8 in flight,
+so 10 reaches the full rate unless Google is slower than that; raise it if so. Retries count against the rate.
 Addresses are started as earlier ones finish and responses go straight to the
 cache, so memory does not grow with the number of addresses.
 
-### Errors
+### Errors and exit codes
 
 `OVER_QUERY_LIMIT` and `UNKNOWN_ERROR` are retried up to three times with
-backoff (1, 2 and 4 seconds). `REQUEST_DENIED` is treated as a problem with
-the key, not the address: after the first one no further request is sent, the
-run prints its summary and exits non-zero with Google's message. Any other
-failure is reported and left uncached; the run still exits zero, so check the
-"not cached" count in the summary.
+backoff (1, 2 and 4 seconds).
+
+`REQUEST_DENIED` and `OVER_DAILY_LIMIT` (which Google uses for a missing or
+invalid key, billing not enabled, a usage cap reached or a bad payment method)
+are problems with the whole run, not the address. A failure to write the cache
+is too, because every further request would be paid for and lost. After the
+first of these no further request is sent, the run prints its summary and
+exits non-zero with the message.
+
+| exit code | meaning |
+| --- | --- |
+| 0 | every address is cached |
+| 1 | the run stopped early (one of the fatal cases above), or any other error such as a missing key or unreadable input |
+| 2 | the run finished, but at least one address is uncached: retries ran out, Google refused the address (`INVALID_REQUEST`), or no response came back. Run it again to retry them |
+
+If both apply, 1 wins. Addresses skipped by `--max-requests` are not
+failures. The summary lists the first 20 uncached addresses with their status.
 
 The key is never written to a log or to the cache.
 
@@ -132,7 +146,7 @@ inputs are not written. An address with no cache entry is kept, with
 | `location_type` | string, null | `ROOFTOP`, `RANGE_INTERPOLATED`, ... |
 | `place_id` | string, null | Google place ID |
 | `geocode_status` | string | `OK`, `ZERO_RESULTS` or `NOT_CACHED` (an older error response shows as it was cached) |
-| `geocoded_at` | string | time of extraction, not of the API call; empty for `NOT_CACHED` |
+| `geocoded_at` | string | when the API call was made (`_request.requested_at`); for entries cached before that was recorded, the cache file's modified time; empty for `NOT_CACHED` |
 | `cache_hash` | string | cache file name, without `.json` |
 | `dedup_key` | string | cleaned, upper-cased address; the cache key before parameters |
 | `partial_match` | bool, null | Google's `partial_match` flag on the first result (false when absent); null with no result |
