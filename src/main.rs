@@ -6,6 +6,7 @@ mod input;
 mod types;
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use tracing::{info, warn};
@@ -64,6 +65,10 @@ struct GeocodeArgs {
     /// (otherwise the first 20)
     #[arg(long)]
     verbose: bool,
+
+    /// Send requests here instead of Google (for tests against a fake server)
+    #[arg(long, env = "GEOCODER_API_BASE_URL", hide = true)]
+    api_base_url: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -105,7 +110,7 @@ enum Commands {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<ExitCode> {
     // Initialise logging
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -117,7 +122,7 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Commands::Geocode(args) => {
-            cmd_geocode(args).await?;
+            return Ok(ExitCode::from(cmd_geocode(args).await?));
         }
         Commands::Extract { input, address_column, cache_dir, output, country } => {
             cmd_extract(input, address_column, cache_dir, output, country)?;
@@ -128,7 +133,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Price of one geocoding request, in USD per 1,000.
@@ -169,7 +174,31 @@ fn address_listing(addresses: &[&str], verbose: bool) -> Vec<String> {
     lines
 }
 
-async fn cmd_geocode(args: GeocodeArgs) -> anyhow::Result<()> {
+/// Exit code of a clean run.
+const EXIT_OK: u8 = 0;
+/// Exit code of a run that finished but left addresses uncached, whether
+/// retries ran out or Google refused the address. Run it again to retry them.
+const EXIT_UNCACHED: u8 = 2;
+
+/// Turn a finished batch into the process exit code. A fatal stop is an error
+/// (a rejected key, a quota or billing block, a cache that cannot be written),
+/// and `main` exits 1 for any error; uncached failures are [`EXIT_UNCACHED`].
+fn exit_code(summary: &geocode::BatchSummary) -> anyhow::Result<u8> {
+    if let Some(message) = &summary.fatal {
+        anyhow::bail!(
+            "{} (run stopped; {} addresses not sent)",
+            message,
+            summary.not_sent
+        );
+    }
+    if summary.failed.is_empty() {
+        Ok(EXIT_OK)
+    } else {
+        Ok(EXIT_UNCACHED)
+    }
+}
+
+async fn cmd_geocode(args: GeocodeArgs) -> anyhow::Result<u8> {
     let GeocodeArgs {
         input,
         address_column,
@@ -180,6 +209,7 @@ async fn cmd_geocode(args: GeocodeArgs) -> anyhow::Result<()> {
         country,
         dry_run,
         verbose,
+        api_base_url,
     } = args;
     // Read and dedup addresses
     let addresses = input::dedup_addresses(input::read_addresses(&input, &address_column)?);
@@ -219,12 +249,12 @@ async fn cmd_geocode(args: GeocodeArgs) -> anyhow::Result<()> {
         for line in address_listing(&wanted, verbose) {
             println!("{}", line);
         }
-        return Ok(());
+        return Ok(EXIT_OK);
     }
 
     if total_to_geocode == 0 {
         info!("Nothing to geocode — all addresses are cached.");
-        return Ok(());
+        return Ok(EXIT_OK);
     }
 
     // Load API key. Only a real run needs it; a dry run sends nothing.
@@ -240,7 +270,10 @@ async fn cmd_geocode(args: GeocodeArgs) -> anyhow::Result<()> {
         .collect();
 
     // Geocode via the batch method
-    let client = geocode::GeocoderClient::new(api_key, concurrency as usize, qps, country);
+    let mut client = geocode::GeocoderClient::new(api_key, concurrency as usize, qps, country);
+    if let Some(url) = api_base_url {
+        client = client.with_base_url(url);
+    }
     let max_req = if max_requests > 0 { Some(max_requests) } else { None };
     let summary = client.geocode_batch(batch_input, &cache_dir, max_req).await;
 
@@ -265,15 +298,7 @@ async fn cmd_geocode(args: GeocodeArgs) -> anyhow::Result<()> {
         }
     }
 
-    if let Some(message) = summary.fatal {
-        anyhow::bail!(
-            "{} (run stopped; {} addresses not sent)",
-            message,
-            summary.not_sent
-        );
-    }
-
-    Ok(())
+    exit_code(&summary)
 }
 
 fn cmd_extract(
@@ -307,6 +332,38 @@ fn cmd_extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn summary(fatal: Option<&str>, failed: usize) -> geocode::BatchSummary {
+        geocode::BatchSummary {
+            fatal: fatal.map(String::from),
+            failed: (0..failed)
+                .map(|i| geocode::Failure {
+                    address_raw: format!("a{i}"),
+                    status: "UNKNOWN_ERROR".into(),
+                    message: String::new(),
+                })
+                .collect(),
+            not_sent: 7,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn exit_code_is_0_for_a_clean_run() {
+        assert_eq!(exit_code(&summary(None, 0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn exit_code_is_2_when_addresses_were_left_uncached() {
+        assert_eq!(exit_code(&summary(None, 3)).unwrap(), EXIT_UNCACHED);
+        assert_eq!(EXIT_UNCACHED, 2);
+    }
+
+    #[test]
+    fn a_fatal_stop_is_an_error_even_with_uncached_failures() {
+        let err = exit_code(&summary(Some("REQUEST_DENIED: bad key"), 3)).unwrap_err().to_string();
+        assert!(err.contains("REQUEST_DENIED: bad key") && err.contains("7 addresses not sent"), "{err}");
+    }
 
     #[test]
     fn preflight_reports_counts_and_cost_at_five_dollars_per_thousand() {
