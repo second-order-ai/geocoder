@@ -1,25 +1,36 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::array::{Array, AsArray, Float64Builder, StringBuilder};
-use arrow::datatypes::{DataType, Field, Float64Type, Schema};
+use arrow::array::{ArrayRef, BooleanArray, Float64Array, Int32Array, StringArray};
+#[cfg(test)]
+use arrow::array::{Array, AsArray};
+#[cfg(test)]
+use arrow::datatypes::{Float64Type, Int32Type};
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
+#[cfg(test)]
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use tracing::info;
 
-use crate::address::{cache_hash, RequestParams};
-use crate::input::{dedup_addresses, read_addresses};
-use crate::types::{AddressInput, GeocodedAddress};
+use crate::address::{cache_hash, clean_address, dedup_key, RequestParams};
+use crate::input::read_addresses;
+use crate::types::GeocodedAddress;
 
 /// Extract structured fields from cached JSON responses, using the input file
 /// (CSV or Parquet) to reconstruct address → cache hash mappings.
 ///
+/// Writes one row per distinct input `address_raw` (exact string), in order of
+/// first appearance, so the caller can join back on its own column. Raw
+/// addresses that clean to the same dedup key share one cache entry and get
+/// the same result. An address with no cache entry gets a `NOT_CACHED` row.
+///
 /// This does not depend on `_manifest.csv`, which concurrent writes can
-/// corrupt. It reads each address from the input, computes the dedup key and
-/// cache hash, then looks up `{cache_dir}/{hash}.json`. `params` must be the
-/// request parameters the addresses were geocoded with.
+/// corrupt. It computes each dedup key and cache hash, then looks up
+/// `{cache_dir}/{hash}.json`. `params` must be the request parameters the
+/// addresses were geocoded with.
 pub fn extract_from_input(
     input: &Path,
     address_column: &str,
@@ -27,34 +38,41 @@ pub fn extract_from_input(
     output_path: &Path,
     params: &RequestParams,
 ) -> anyhow::Result<Vec<GeocodedAddress>> {
+    let mut seen_raw = HashSet::new();
+    // One cache read per dedup key, however many raw spellings share it.
+    let mut by_key: HashMap<String, GeocodedAddress> = HashMap::new();
     let mut records = Vec::new();
 
-    for AddressInput { address_raw: raw, address_clean: clean, dedup_key: key } in
-        dedup_addresses(read_addresses(input, address_column)?)
-    {
-        let hash = cache_hash(&key, params);
-        let json_path = cache_dir.join(format!("{}.json", hash));
-
-        if json_path.exists() {
-            let contents = fs::read_to_string(&json_path)?;
-            let json: serde_json::Value = serde_json::from_str(&contents)?;
-            let geocoded = parse_google_response(&raw, &clean, &hash, &json);
-            records.push(geocoded);
-        } else {
-            // Address was not geocoded — include with a NOT_CACHED status
-            records.push(GeocodedAddress {
-                address_raw: raw,
-                address_clean: clean,
-                google_formatted_address: None,
-                latitude: None,
-                longitude: None,
-                location_type: None,
-                place_id: None,
-                geocode_status: "NOT_CACHED".to_string(),
-                geocoded_at: String::new(),
-                cache_hash: hash,
-            });
+    for raw in read_addresses(input, address_column)? {
+        if !seen_raw.insert(raw.clone()) {
+            continue;
         }
+        let clean = clean_address(&raw);
+        let key = dedup_key(&raw);
+        if !by_key.contains_key(&key) {
+            let hash = cache_hash(&key, params);
+            let json_path = cache_dir.join(format!("{}.json", hash));
+            let parsed = if json_path.exists() {
+                let json = serde_json::from_str(&fs::read_to_string(&json_path)?)?;
+                parse_google_response(&raw, &clean, &key, &hash, &json)
+            } else {
+                // Not geocoded: keep the row so the caller can see the gap.
+                GeocodedAddress {
+                    address_raw: raw.clone(),
+                    address_clean: clean.clone(),
+                    dedup_key: key.clone(),
+                    geocode_status: "NOT_CACHED".to_string(),
+                    cache_hash: hash,
+                    ..Default::default()
+                }
+            };
+            by_key.insert(key.clone(), parsed);
+        }
+        records.push(GeocodedAddress {
+            address_raw: raw,
+            address_clean: clean,
+            ..by_key[&key].clone()
+        });
     }
 
     info!("Extracted {} records from cache", records.len());
@@ -66,111 +84,126 @@ pub fn extract_from_input(
     Ok(records)
 }
 
+/// The long name of the first address component with the given type.
+fn component(result: &serde_json::Value, type_: &str) -> Option<String> {
+    result["address_components"]
+        .as_array()?
+        .iter()
+        .find(|c| {
+            c["types"]
+                .as_array()
+                .is_some_and(|t| t.iter().any(|t| t == type_))
+        })
+        .and_then(|c| c["long_name"].as_str())
+        .map(String::from)
+}
+
 /// Parse a Google Geocoding API JSON response into a GeocodedAddress.
+/// Result fields come from the first result.
 fn parse_google_response(
     address_raw: &str,
     address_clean: &str,
+    dedup_key: &str,
     cache_hash: &str,
     json: &serde_json::Value,
 ) -> GeocodedAddress {
     let status = json["status"].as_str().unwrap_or("UNKNOWN").to_string();
 
-    let result = json["results"].as_array().and_then(|r| r.first());
-
-    let (formatted, lat, lng, loc_type, place_id) = if let Some(r) = result {
-        let formatted = r["formatted_address"].as_str().map(String::from);
-        let lat = r["geometry"]["location"]["lat"].as_f64();
-        let lng = r["geometry"]["location"]["lng"].as_f64();
-        let loc_type = r["geometry"]["location_type"].as_str().map(String::from);
-        let place_id = r["place_id"].as_str().map(String::from);
-        (formatted, lat, lng, loc_type, place_id)
-    } else {
-        (None, None, None, None, None)
-    };
-
-    GeocodedAddress {
+    let results = json["results"].as_array();
+    let mut parsed = GeocodedAddress {
         address_raw: address_raw.to_string(),
         address_clean: address_clean.to_string(),
-        google_formatted_address: formatted,
-        latitude: lat,
-        longitude: lng,
-        location_type: loc_type,
-        place_id,
+        dedup_key: dedup_key.to_string(),
         geocode_status: status,
         geocoded_at: chrono::Utc::now().to_rfc3339(),
         cache_hash: cache_hash.to_string(),
+        n_results: results.map(|r| r.len() as i32),
+        ..Default::default()
+    };
+
+    if let Some(r) = results.and_then(|r| r.first()) {
+        parsed.google_formatted_address = r["formatted_address"].as_str().map(String::from);
+        parsed.latitude = r["geometry"]["location"]["lat"].as_f64();
+        parsed.longitude = r["geometry"]["location"]["lng"].as_f64();
+        parsed.location_type = r["geometry"]["location_type"].as_str().map(String::from);
+        parsed.place_id = r["place_id"].as_str().map(String::from);
+        // Google leaves partial_match out when the match is exact.
+        parsed.partial_match = Some(r["partial_match"].as_bool().unwrap_or(false));
+        parsed.result_types = r["types"].as_array().map(|t| {
+            t.iter().filter_map(|t| t.as_str()).collect::<Vec<_>>().join(",")
+        });
+        parsed.street_number = component(r, "street_number");
+        parsed.route = component(r, "route");
+        parsed.sublocality = component(r, "sublocality");
+        parsed.locality = component(r, "locality");
+        parsed.administrative_area_level_1 = component(r, "administrative_area_level_1");
+        parsed.postal_code = component(r, "postal_code");
+        parsed.country = component(r, "country");
     }
+
+    parsed
+}
+
+/// The Parquet schema. Existing columns first, in their original order, so
+/// readers that go by position still work; new columns after.
+fn parquet_schema() -> Schema {
+    let text = |name: &str, nullable| Field::new(name, DataType::Utf8, nullable);
+    Schema::new(vec![
+        text("address_raw", false),
+        text("address_clean", false),
+        text("google_formatted_address", true),
+        Field::new("latitude", DataType::Float64, true),
+        Field::new("longitude", DataType::Float64, true),
+        text("location_type", true),
+        text("place_id", true),
+        text("geocode_status", false),
+        text("geocoded_at", false),
+        text("cache_hash", false),
+        text("dedup_key", false),
+        Field::new("partial_match", DataType::Boolean, true),
+        text("result_types", true),
+        Field::new("n_results", DataType::Int32, true),
+        text("street_number", true),
+        text("route", true),
+        text("sublocality", true),
+        text("locality", true),
+        text("administrative_area_level_1", true),
+        text("postal_code", true),
+        text("country", true),
+    ])
 }
 
 /// Write a slice of GeocodedAddress to a Parquet file.
 fn write_parquet(records: &[GeocodedAddress], path: &Path) -> anyhow::Result<()> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("address_raw", DataType::Utf8, false),
-        Field::new("address_clean", DataType::Utf8, false),
-        Field::new("google_formatted_address", DataType::Utf8, true),
-        Field::new("latitude", DataType::Float64, true),
-        Field::new("longitude", DataType::Float64, true),
-        Field::new("location_type", DataType::Utf8, true),
-        Field::new("place_id", DataType::Utf8, true),
-        Field::new("geocode_status", DataType::Utf8, false),
-        Field::new("geocoded_at", DataType::Utf8, false),
-        Field::new("cache_hash", DataType::Utf8, false),
-    ]));
+    let schema = Arc::new(parquet_schema());
 
-    let mut col_raw = StringBuilder::new();
-    let mut col_clean = StringBuilder::new();
-    let mut col_formatted = StringBuilder::new();
-    let mut col_lat = Float64Builder::new();
-    let mut col_lng = Float64Builder::new();
-    let mut col_loc_type = StringBuilder::new();
-    let mut col_place_id = StringBuilder::new();
-    let mut col_status = StringBuilder::new();
-    let mut col_at = StringBuilder::new();
-    let mut col_hash = StringBuilder::new();
-
-    for r in records {
-        col_raw.append_value(&r.address_raw);
-        col_clean.append_value(&r.address_clean);
-        match &r.google_formatted_address {
-            Some(v) => col_formatted.append_value(v),
-            None => col_formatted.append_null(),
-        }
-        match r.latitude {
-            Some(v) => col_lat.append_value(v),
-            None => col_lat.append_null(),
-        }
-        match r.longitude {
-            Some(v) => col_lng.append_value(v),
-            None => col_lng.append_null(),
-        }
-        match &r.location_type {
-            Some(v) => col_loc_type.append_value(v),
-            None => col_loc_type.append_null(),
-        }
-        match &r.place_id {
-            Some(v) => col_place_id.append_value(v),
-            None => col_place_id.append_null(),
-        }
-        col_status.append_value(&r.geocode_status);
-        col_at.append_value(&r.geocoded_at);
-        col_hash.append_value(&r.cache_hash);
-    }
-
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(col_raw.finish()),
-            Arc::new(col_clean.finish()),
-            Arc::new(col_formatted.finish()),
-            Arc::new(col_lat.finish()),
-            Arc::new(col_lng.finish()),
-            Arc::new(col_loc_type.finish()),
-            Arc::new(col_place_id.finish()),
-            Arc::new(col_status.finish()),
-            Arc::new(col_at.finish()),
-            Arc::new(col_hash.finish()),
-        ],
-    )?;
+    let text = |get: fn(&GeocodedAddress) -> Option<&str>| -> ArrayRef {
+        Arc::new(StringArray::from_iter(records.iter().map(get)))
+    };
+    let columns: Vec<ArrayRef> = vec![
+        text(|r| Some(&r.address_raw)),
+        text(|r| Some(&r.address_clean)),
+        text(|r| r.google_formatted_address.as_deref()),
+        Arc::new(Float64Array::from_iter(records.iter().map(|r| r.latitude))),
+        Arc::new(Float64Array::from_iter(records.iter().map(|r| r.longitude))),
+        text(|r| r.location_type.as_deref()),
+        text(|r| r.place_id.as_deref()),
+        text(|r| Some(&r.geocode_status)),
+        text(|r| Some(&r.geocoded_at)),
+        text(|r| Some(&r.cache_hash)),
+        text(|r| Some(&r.dedup_key)),
+        Arc::new(BooleanArray::from_iter(records.iter().map(|r| r.partial_match))),
+        text(|r| r.result_types.as_deref()),
+        Arc::new(Int32Array::from_iter(records.iter().map(|r| r.n_results))),
+        text(|r| r.street_number.as_deref()),
+        text(|r| r.route.as_deref()),
+        text(|r| r.sublocality.as_deref()),
+        text(|r| r.locality.as_deref()),
+        text(|r| r.administrative_area_level_1.as_deref()),
+        text(|r| r.postal_code.as_deref()),
+        text(|r| r.country.as_deref()),
+    ];
+    let batch = RecordBatch::try_new(schema.clone(), columns)?;
 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -187,55 +220,49 @@ fn write_parquet(records: &[GeocodedAddress], path: &Path) -> anyhow::Result<()>
 #[cfg(test)]
 fn read_parquet(path: &Path) -> anyhow::Result<Vec<GeocodedAddress>> {
     let file = fs::File::open(path)?;
-    let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
-    let reader = builder.build()?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
 
     let mut results = Vec::new();
-    for batch_result in reader {
-        let batch = batch_result?;
-        let col_raw = batch.column(0).as_string::<i32>();
-        let col_clean = batch.column(1).as_string::<i32>();
-        let col_formatted = batch.column(2).as_string::<i32>();
-        let col_lat = batch.column(3).as_primitive::<Float64Type>();
-        let col_lng = batch.column(4).as_primitive::<Float64Type>();
-        let col_loc_type = batch.column(5).as_string::<i32>();
-        let col_place_id = batch.column(6).as_string::<i32>();
-        let col_status = batch.column(7).as_string::<i32>();
-        let col_at = batch.column(8).as_string::<i32>();
-        let col_hash = batch.column(9).as_string::<i32>();
+    for batch in reader {
+        let batch = batch?;
+        let text = |name: &str| batch.column_by_name(name).unwrap().as_string::<i32>().clone();
+        let opt = |col: &arrow::array::StringArray, i: usize| {
+            (!col.is_null(i)).then(|| col.value(i).to_string())
+        };
+        let (raw, clean, formatted) = (text("address_raw"), text("address_clean"), text("google_formatted_address"));
+        let (loc_type, place_id, status) = (text("location_type"), text("place_id"), text("geocode_status"));
+        let (at, hash, key) = (text("geocoded_at"), text("cache_hash"), text("dedup_key"));
+        let (types, street_number, route) = (text("result_types"), text("street_number"), text("route"));
+        let (sublocality, locality) = (text("sublocality"), text("locality"));
+        let (admin, postal, country) = (text("administrative_area_level_1"), text("postal_code"), text("country"));
+        let lat = batch.column_by_name("latitude").unwrap().as_primitive::<Float64Type>().clone();
+        let lng = batch.column_by_name("longitude").unwrap().as_primitive::<Float64Type>().clone();
+        let partial = batch.column_by_name("partial_match").unwrap().as_boolean().clone();
+        let n = batch.column_by_name("n_results").unwrap().as_primitive::<Int32Type>().clone();
 
         for i in 0..batch.num_rows() {
             results.push(GeocodedAddress {
-                address_raw: col_raw.value(i).to_string(),
-                address_clean: col_clean.value(i).to_string(),
-                google_formatted_address: if col_formatted.is_null(i) {
-                    None
-                } else {
-                    Some(col_formatted.value(i).to_string())
-                },
-                latitude: if col_lat.is_null(i) {
-                    None
-                } else {
-                    Some(col_lat.value(i))
-                },
-                longitude: if col_lng.is_null(i) {
-                    None
-                } else {
-                    Some(col_lng.value(i))
-                },
-                location_type: if col_loc_type.is_null(i) {
-                    None
-                } else {
-                    Some(col_loc_type.value(i).to_string())
-                },
-                place_id: if col_place_id.is_null(i) {
-                    None
-                } else {
-                    Some(col_place_id.value(i).to_string())
-                },
-                geocode_status: col_status.value(i).to_string(),
-                geocoded_at: col_at.value(i).to_string(),
-                cache_hash: col_hash.value(i).to_string(),
+                address_raw: raw.value(i).to_string(),
+                address_clean: clean.value(i).to_string(),
+                dedup_key: key.value(i).to_string(),
+                google_formatted_address: opt(&formatted, i),
+                latitude: (!lat.is_null(i)).then(|| lat.value(i)),
+                longitude: (!lng.is_null(i)).then(|| lng.value(i)),
+                location_type: opt(&loc_type, i),
+                place_id: opt(&place_id, i),
+                geocode_status: status.value(i).to_string(),
+                geocoded_at: at.value(i).to_string(),
+                cache_hash: hash.value(i).to_string(),
+                partial_match: (!partial.is_null(i)).then(|| partial.value(i)),
+                result_types: opt(&types, i),
+                n_results: (!n.is_null(i)).then(|| n.value(i)),
+                street_number: opt(&street_number, i),
+                route: opt(&route, i),
+                sublocality: opt(&sublocality, i),
+                locality: opt(&locality, i),
+                administrative_area_level_1: opt(&admin, i),
+                postal_code: opt(&postal, i),
+                country: opt(&country, i),
             });
         }
     }
@@ -250,7 +277,6 @@ fn read_parquet(path: &Path) -> anyhow::Result<Vec<GeocodedAddress>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::address::dedup_key;
     use crate::cache;
     use serde_json::json;
     use tempfile::TempDir;
@@ -293,7 +319,7 @@ mod tests {
     #[test]
     fn parse_ok_response_extracts_all_fields() {
         let json = fake_ok_response("12 Example Drive, Northfield, Sampleton 8024", -43.55, 172.60);
-        let result = parse_google_response("17 Example Drive", "17 EXAMPLE DRIVE", "abc123", &json);
+        let result = parse_google_response("17 Example Drive", "17 EXAMPLE DRIVE", "17 EXAMPLE DRIVE", "abc123", &json);
 
         assert_eq!(result.address_raw, "17 Example Drive");
         assert_eq!(result.address_clean, "17 EXAMPLE DRIVE");
@@ -313,7 +339,7 @@ mod tests {
     #[test]
     fn parse_zero_results_has_nulls_for_location() {
         let json = fake_zero_results_response();
-        let result = parse_google_response("Nowhere St", "NOWHERE ST", "hash1", &json);
+        let result = parse_google_response("Nowhere St", "NOWHERE ST", "NOWHERE ST", "hash1", &json);
 
         assert_eq!(result.geocode_status, "ZERO_RESULTS");
         assert!(result.latitude.is_none());
@@ -326,7 +352,7 @@ mod tests {
     #[test]
     fn parse_error_response_captures_status() {
         let json = fake_error_response();
-        let result = parse_google_response("Test", "TEST", "hash2", &json);
+        let result = parse_google_response("Test", "TEST", "TEST", "hash2", &json);
 
         assert_eq!(result.geocode_status, "REQUEST_DENIED");
         assert!(result.latitude.is_none());
@@ -335,7 +361,7 @@ mod tests {
     #[test]
     fn parse_response_without_status_defaults_to_unknown() {
         let json = json!({"results": []});
-        let result = parse_google_response("Test", "TEST", "hash3", &json);
+        let result = parse_google_response("Test", "TEST", "TEST", "hash3", &json);
 
         assert_eq!(result.geocode_status, "UNKNOWN");
     }
@@ -353,7 +379,7 @@ mod tests {
             }],
             "status": "OK"
         });
-        let result = parse_google_response("raw", "CLEAN", "hash4", &json);
+        let result = parse_google_response("raw", "CLEAN", "CLEAN", "hash4", &json);
 
         assert_eq!(result.location_type.as_deref(), Some("RANGE_INTERPOLATED"));
     }
@@ -369,6 +395,7 @@ mod tests {
             GeocodedAddress {
                 address_raw: "17 Example Drive".to_string(),
                 address_clean: "17 EXAMPLE DRIVE".to_string(),
+                dedup_key: "17 EXAMPLE DRIVE".to_string(),
                 google_formatted_address: Some("12 Example Drive, Sampleton".to_string()),
                 latitude: Some(-43.55),
                 longitude: Some(172.60),
@@ -377,18 +404,26 @@ mod tests {
                 geocode_status: "OK".to_string(),
                 geocoded_at: "2026-03-09T12:00:00Z".to_string(),
                 cache_hash: "abc123".to_string(),
+                partial_match: Some(true),
+                result_types: Some("premise,street_address".to_string()),
+                n_results: Some(2),
+                street_number: Some("12".to_string()),
+                route: Some("Example Drive".to_string()),
+                sublocality: Some("Northfield".to_string()),
+                locality: Some("Sampleton".to_string()),
+                administrative_area_level_1: Some("Sampleshire".to_string()),
+                postal_code: Some("8024".to_string()),
+                country: Some("New Zealand".to_string()),
             },
             GeocodedAddress {
                 address_raw: "Nowhere St".to_string(),
                 address_clean: "NOWHERE ST".to_string(),
-                google_formatted_address: None,
-                latitude: None,
-                longitude: None,
-                location_type: None,
-                place_id: None,
+                dedup_key: "NOWHERE ST".to_string(),
                 geocode_status: "ZERO_RESULTS".to_string(),
                 geocoded_at: "2026-03-09T12:01:00Z".to_string(),
                 cache_hash: "def456".to_string(),
+                n_results: Some(0),
+                ..Default::default()
             },
         ];
 
@@ -411,6 +446,7 @@ mod tests {
         assert_eq!(loaded[0].place_id.as_deref(), Some("ChIJabc"));
         assert_eq!(loaded[0].geocode_status, "OK");
         assert_eq!(loaded[0].cache_hash, "abc123");
+        assert_eq!(loaded[0], records[0]);
 
         // Second record — ZERO_RESULTS with nulls
         assert_eq!(loaded[1].address_raw, "Nowhere St");
@@ -418,6 +454,7 @@ mod tests {
         assert!(loaded[1].longitude.is_none());
         assert!(loaded[1].google_formatted_address.is_none());
         assert_eq!(loaded[1].geocode_status, "ZERO_RESULTS");
+        assert_eq!(loaded[1], records[1], "nulls must stay null");
     }
 
     #[test]
@@ -428,14 +465,8 @@ mod tests {
         let records = vec![GeocodedAddress {
             address_raw: "Test".to_string(),
             address_clean: "TEST".to_string(),
-            google_formatted_address: None,
-            latitude: None,
-            longitude: None,
-            location_type: None,
-            place_id: None,
             geocode_status: "OK".to_string(),
-            geocoded_at: "2026-01-01T00:00:00Z".to_string(),
-            cache_hash: "h1".to_string(),
+            ..Default::default()
         }];
 
         write_parquet(&records, &output).unwrap();
@@ -505,5 +536,168 @@ mod tests {
         assert_eq!(got[0].address_raw, "17 Example Drive");
         assert_eq!(got[0].geocode_status, "OK");
         assert!(extract_from_input(&input, "address_raw", &cache_dir, &out, &none).is_err());
+    }
+
+    // ── richer output ─────────────────────────────────────────────────
+
+    fn full_response() -> serde_json::Value {
+        json!({
+            "results": [
+                {
+                    "formatted_address": "12 Example Drive, Northfield, Sampleton 8024, New Zealand",
+                    "geometry": { "location": { "lat": -43.55, "lng": 172.6 }, "location_type": "ROOFTOP" },
+                    "place_id": "ChIJfirst",
+                    "partial_match": true,
+                    "types": ["premise", "street_address"],
+                    "address_components": [
+                        { "long_name": "12", "short_name": "12", "types": ["street_number"] },
+                        { "long_name": "Example Drive", "short_name": "Example Dr", "types": ["route"] },
+                        { "long_name": "Northfield", "short_name": "Northfield", "types": ["political", "sublocality", "sublocality_level_1"] },
+                        { "long_name": "Sampleton", "short_name": "Sampleton", "types": ["locality", "political"] },
+                        { "long_name": "Sampleshire", "short_name": "SS", "types": ["administrative_area_level_1", "political"] },
+                        { "long_name": "New Zealand", "short_name": "NZ", "types": ["country", "political"] },
+                        { "long_name": "8024", "short_name": "8024", "types": ["postal_code"] }
+                    ]
+                },
+                {
+                    "formatted_address": "Second",
+                    "geometry": { "location": { "lat": 1.0, "lng": 2.0 }, "location_type": "APPROXIMATE" },
+                    "place_id": "ChIJsecond",
+                    "types": ["route"],
+                    "address_components": [{ "long_name": "Other", "short_name": "O", "types": ["locality"] }]
+                }
+            ],
+            "status": "OK"
+        })
+    }
+
+    #[test]
+    fn parse_takes_components_and_flags_from_the_first_result() {
+        let r = parse_google_response("raw", "RAW", "KEY", "h", &full_response());
+
+        assert_eq!(r.dedup_key, "KEY");
+        assert_eq!(r.place_id.as_deref(), Some("ChIJfirst"));
+        assert_eq!(r.partial_match, Some(true));
+        assert_eq!(r.result_types.as_deref(), Some("premise,street_address"));
+        assert_eq!(r.n_results, Some(2));
+        assert_eq!(r.street_number.as_deref(), Some("12"));
+        assert_eq!(r.route.as_deref(), Some("Example Drive"), "long_name, not short_name");
+        assert_eq!(r.sublocality.as_deref(), Some("Northfield"));
+        assert_eq!(r.locality.as_deref(), Some("Sampleton"), "not the second result's locality");
+        assert_eq!(r.administrative_area_level_1.as_deref(), Some("Sampleshire"));
+        assert_eq!(r.postal_code.as_deref(), Some("8024"));
+        assert_eq!(r.country.as_deref(), Some("New Zealand"));
+    }
+
+    #[test]
+    fn parse_missing_components_are_null_and_absent_partial_match_is_false() {
+        // fake_ok_response has only a locality component and no partial_match.
+        let r = parse_google_response("raw", "RAW", "KEY", "h", &fake_ok_response("x", -43.5, 172.6));
+
+        assert_eq!(r.partial_match, Some(false), "Google omits the field for exact matches");
+        assert_eq!(r.locality.as_deref(), Some("Sampleton"));
+        assert!(r.street_number.is_none() && r.route.is_none() && r.postal_code.is_none());
+        assert!(r.country.is_none() && r.sublocality.is_none());
+        assert!(r.result_types.is_none(), "no types in the response");
+        assert_eq!(r.n_results, Some(1));
+    }
+
+    #[test]
+    fn parse_zero_results_has_no_result_fields_but_counts_zero() {
+        let r = parse_google_response("raw", "RAW", "KEY", "h", &fake_zero_results_response());
+
+        assert_eq!(r.n_results, Some(0));
+        assert!(r.partial_match.is_none() && r.result_types.is_none() && r.country.is_none());
+    }
+
+    #[test]
+    fn extract_writes_one_row_per_distinct_raw_address() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        // Three raw spellings of one address, one exact repeat, one other.
+        let input = write_input(
+            tmp.path(),
+            &["17 Example Drive", "17 EXAMPLE DRIVE", "17 Example Drive", "17 Example Drive.", "1 Other St"],
+        );
+        let none = RequestParams::new(None);
+        cache_under(&cache_dir, "17 Example Drive", &none);
+
+        let out = tmp.path().join("out.parquet");
+        extract_from_input(&input, "address_raw", &cache_dir, &out, &none).unwrap();
+        let rows = read_parquet(&out).unwrap();
+
+        let raws: Vec<_> = rows.iter().map(|r| r.address_raw.as_str()).collect();
+        assert_eq!(raws, ["17 Example Drive", "17 EXAMPLE DRIVE", "17 Example Drive.", "1 Other St"]);
+        // Same answer for every spelling, joinable on the exact raw string.
+        assert!(rows[..3].iter().all(|r| r.dedup_key == "17 EXAMPLE DRIVE" && r.geocode_status == "OK"));
+        assert!(rows[..3].iter().all(|r| r.place_id.as_deref() == Some("ChIJtest123")));
+        assert_eq!(rows[1].address_clean, "17 EXAMPLE DRIVE", "clean keeps each row's own spelling");
+        assert_eq!(rows[2].address_clean, "17 Example Drive");
+        assert_eq!(rows[0].cache_hash, rows[1].cache_hash);
+    }
+
+    #[test]
+    fn extract_keeps_uncached_addresses_as_not_cached_rows() {
+        let tmp = TempDir::new().unwrap();
+        let input = write_input(tmp.path(), &["1 Other St"]);
+        let out = tmp.path().join("out.parquet");
+
+        extract_from_input(&input, "address_raw", &tmp.path().join("no_cache"), &out, &RequestParams::new(Some("NZ")))
+            .unwrap();
+        let rows = read_parquet(&out).unwrap();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].geocode_status, "NOT_CACHED");
+        assert_eq!(rows[0].dedup_key, "1 OTHER ST");
+        assert_eq!(rows[0].cache_hash, cache_hash("1 OTHER ST", &RequestParams::new(Some("NZ"))));
+        assert!(rows[0].n_results.is_none() && rows[0].latitude.is_none() && rows[0].partial_match.is_none());
+    }
+
+    #[test]
+    fn extract_reads_parquet_input_with_large_utf8() {
+        use arrow::array::LargeStringArray;
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let none = RequestParams::new(None);
+        cache_under(&cache_dir, "17 Example Drive", &none);
+
+        let schema = Arc::new(Schema::new(vec![Field::new("address_raw", DataType::LargeUtf8, true)]));
+        let col: ArrayRef = Arc::new(LargeStringArray::from(vec![Some("17 Example Drive"), None]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![col]).unwrap();
+        let input = tmp.path().join("in.parquet");
+        let mut w = ArrowWriter::try_new(fs::File::create(&input).unwrap(), schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+
+        let out = tmp.path().join("out.parquet");
+        let got = extract_from_input(&input, "address_raw", &cache_dir, &out, &none).unwrap();
+        assert_eq!(got.len(), 1, "the null row is skipped");
+        assert_eq!(got[0].geocode_status, "OK");
+    }
+
+    #[test]
+    fn output_schema_has_the_documented_columns_and_types() {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("out.parquet");
+        write_parquet(&[], &out).unwrap();
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&out).unwrap()).unwrap();
+        let described: Vec<String> = reader
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| format!("{}:{}", f.name(), f.data_type()))
+            .collect();
+        assert_eq!(
+            described,
+            [
+                "address_raw:Utf8", "address_clean:Utf8", "google_formatted_address:Utf8",
+                "latitude:Float64", "longitude:Float64", "location_type:Utf8", "place_id:Utf8",
+                "geocode_status:Utf8", "geocoded_at:Utf8", "cache_hash:Utf8", "dedup_key:Utf8",
+                "partial_match:Boolean", "result_types:Utf8", "n_results:Int32",
+                "street_number:Utf8", "route:Utf8", "sublocality:Utf8", "locality:Utf8",
+                "administrative_area_level_1:Utf8", "postal_code:Utf8", "country:Utf8",
+            ]
+        );
     }
 }

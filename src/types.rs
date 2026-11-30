@@ -11,13 +11,15 @@ pub struct AddressInput {
     pub dedup_key: String,
 }
 
-/// A geocoded address result extracted from a cached Google API response.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One output row: an input address and what the cache says about it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GeocodedAddress {
     /// Original address as it appears in the source data.
     pub address_raw: String,
     /// Normalised/cleaned address used for deduplication.
     pub address_clean: String,
+    /// Deduplication key: the cleaned address, upper-cased.
+    pub dedup_key: String,
     /// Full formatted address returned by Google.
     pub google_formatted_address: Option<String>,
     /// WGS84 latitude.
@@ -34,4 +36,19 @@ pub struct GeocodedAddress {
     pub geocoded_at: String,
     /// SHA256 hash used as the cache filename.
     pub cache_hash: String,
+    /// Google flagged the first result as a partial match of the request.
+    /// Null when there is no result.
+    pub partial_match: Option<bool>,
+    /// The first result's types, comma-joined.
+    pub result_types: Option<String>,
+    /// How many results Google returned. Null when the address is not cached.
+    pub n_results: Option<i32>,
+    /// Long names of the first result's address components, by type.
+    pub street_number: Option<String>,
+    pub route: Option<String>,
+    pub sublocality: Option<String>,
+    pub locality: Option<String>,
+    pub administrative_area_level_1: Option<String>,
+    pub postal_code: Option<String>,
+    pub country: Option<String>,
 }
