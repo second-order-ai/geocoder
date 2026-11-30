@@ -57,9 +57,14 @@ enum Commands {
         #[arg(long, env = "GEOCODER_COUNTRY")]
         country: Option<String>,
 
-        /// Show what would be geocoded without making API calls
+        /// Show the counts and the estimated cost without making API calls
         #[arg(long)]
         dry_run: bool,
+
+        /// With --dry-run, list every address that would be geocoded
+        /// (otherwise the first 20)
+        #[arg(long)]
+        verbose: bool,
     },
 
     /// Extract fields from cached JSON responses into a Parquet file
@@ -116,8 +121,9 @@ async fn main() -> anyhow::Result<()> {
             max_requests,
             country,
             dry_run,
+            verbose,
         } => {
-            cmd_geocode(input, address_column, cache_dir, concurrency, qps, max_requests, country, dry_run).await?;
+            cmd_geocode(input, address_column, cache_dir, concurrency, qps, max_requests, country, dry_run, verbose).await?;
         }
         Commands::Extract { input, address_column, cache_dir, output, country } => {
             cmd_extract(input, address_column, cache_dir, output, country)?;
@@ -131,6 +137,44 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Price of one geocoding request, in USD per 1,000.
+const USD_PER_1000_REQUESTS: f64 = 5.0;
+
+/// How many addresses a dry run lists unless `--verbose` is given.
+const DRY_RUN_LISTED: usize = 20;
+
+/// The pre-flight counts: what the input holds, what the cache covers, what a
+/// run would fetch, and what that costs.
+fn preflight_summary(unique: usize, cached: usize, to_fetch: usize) -> String {
+    format!(
+        "Unique addresses: {}\nAlready cached:   {}\nTo fetch:         {}\nEstimated cost:   USD {:.2} (at USD {} per 1,000)",
+        unique,
+        cached,
+        to_fetch,
+        to_fetch as f64 * USD_PER_1000_REQUESTS / 1000.0,
+        USD_PER_1000_REQUESTS
+    )
+}
+
+/// The numbered lines a dry run prints for the addresses to fetch: all of
+/// them with `verbose`, otherwise the first few and a count of the rest.
+fn address_listing(addresses: &[&str], verbose: bool) -> Vec<String> {
+    let shown = if verbose { addresses.len() } else { addresses.len().min(DRY_RUN_LISTED) };
+    let mut lines: Vec<String> = addresses
+        .iter()
+        .take(shown)
+        .enumerate()
+        .map(|(i, a)| format!("  {:>4}. {}", i + 1, a))
+        .collect();
+    if shown < addresses.len() {
+        lines.push(format!(
+            "  ... and {} more (--verbose lists all)",
+            addresses.len() - shown
+        ));
+    }
+    lines
+}
+
 async fn cmd_geocode(
     input: PathBuf,
     address_column: String,
@@ -140,12 +184,8 @@ async fn cmd_geocode(
     max_requests: usize,
     country: Option<String>,
     dry_run: bool,
+    verbose: bool,
 ) -> anyhow::Result<()> {
-    // Load API key
-    dotenvy::dotenv().ok();
-    let api_key = std::env::var("GOOGLE_MAPS_API_KEY")
-        .map_err(|_| anyhow::anyhow!("GOOGLE_MAPS_API_KEY not set. Check .env file."))?;
-
     // Read and dedup addresses
     let addresses = input::dedup_addresses(input::read_addresses(&input, &address_column)?);
     info!("Read {} unique addresses from {}", addresses.len(), input.display());
@@ -166,21 +206,23 @@ async fn cmd_geocode(
         to_geocode.len()
     };
 
-    info!(
-        "{} addresses to geocode ({} already cached){}",
-        total_to_geocode,
-        cached.len(),
-        if max_requests > 0 {
-            format!(" [limited to {} requests]", max_requests)
-        } else {
-            String::new()
-        }
+    println!(
+        "{}",
+        preflight_summary(addresses.len(), cached.len(), total_to_geocode)
     );
+    if max_requests > 0 && to_geocode.len() > total_to_geocode {
+        println!("(limited to {} requests by --max-requests)", max_requests);
+    }
 
     if dry_run {
-        info!("DRY RUN — addresses that would be geocoded:");
-        for (i, a) in to_geocode.iter().enumerate().take(total_to_geocode) {
-            info!("  {:>4}. {}", i + 1, a.address_clean);
+        println!("DRY RUN: nothing was sent. Addresses that would be geocoded:");
+        let wanted: Vec<&str> = to_geocode
+            .iter()
+            .take(total_to_geocode)
+            .map(|a| a.address_clean.as_str())
+            .collect();
+        for line in address_listing(&wanted, verbose) {
+            println!("{}", line);
         }
         return Ok(());
     }
@@ -189,6 +231,11 @@ async fn cmd_geocode(
         info!("Nothing to geocode — all addresses are cached.");
         return Ok(());
     }
+
+    // Load API key. Only a real run needs it; a dry run sends nothing.
+    dotenvy::dotenv().ok();
+    let api_key = std::env::var("GOOGLE_MAPS_API_KEY")
+        .map_err(|_| anyhow::anyhow!("GOOGLE_MAPS_API_KEY not set. Check .env file."))?;
 
     // Build (raw, clean, dedup_key) triples for the batch
     let batch_input: Vec<(String, String, String)> = to_geocode
@@ -260,4 +307,57 @@ fn cmd_extract(
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preflight_reports_counts_and_cost_at_five_dollars_per_thousand() {
+        let text = preflight_summary(50_000, 8_000, 42_000);
+        assert!(text.contains("Unique addresses: 50000"), "{text}");
+        assert!(text.contains("Already cached:   8000"), "{text}");
+        assert!(text.contains("To fetch:         42000"), "{text}");
+        assert!(text.contains("USD 210.00"), "{text}");
+    }
+
+    #[test]
+    fn preflight_cost_is_zero_when_everything_is_cached() {
+        assert!(preflight_summary(10, 10, 0).contains("USD 0.00"));
+    }
+
+    #[test]
+    fn preflight_cost_is_shown_in_cents() {
+        assert!(preflight_summary(250, 0, 250).contains("USD 1.25 "));
+    }
+
+    #[test]
+    fn listing_stops_at_twenty_without_verbose() {
+        let addrs: Vec<String> = (1..=25).map(|i| format!("{i} Example St")).collect();
+        let refs: Vec<&str> = addrs.iter().map(String::as_str).collect();
+
+        let lines = address_listing(&refs, false);
+
+        assert_eq!(lines.len(), 21);
+        assert!(lines[19].ends_with("20 Example St"), "{}", lines[19]);
+        assert!(lines[20].contains("and 5 more"), "{}", lines[20]);
+    }
+
+    #[test]
+    fn listing_shows_everything_with_verbose() {
+        let addrs: Vec<String> = (1..=25).map(|i| format!("{i} Example St")).collect();
+        let refs: Vec<&str> = addrs.iter().map(String::as_str).collect();
+
+        let lines = address_listing(&refs, true);
+
+        assert_eq!(lines.len(), 25);
+        assert!(lines.iter().all(|l| !l.contains("more")));
+    }
+
+    #[test]
+    fn short_listing_has_no_more_line() {
+        assert_eq!(address_listing(&["1 A St", "2 B St"], false).len(), 2);
+        assert!(address_listing(&[], false).is_empty());
+    }
 }
