@@ -85,10 +85,105 @@ struct GeocodeArgs {
     api_base_url: Option<String>,
 }
 
+/// Options of the `places` command.
+#[derive(clap::Args)]
+struct PlacesArgs {
+    /// Input queries: a .csv or .parquet file, chosen by extension
+    #[arg(short, long, default_value = "data/04_feature/addresses_to_geocode.csv")]
+    input: PathBuf,
+
+    /// Name of the column holding the text query (a business name and street)
+    #[arg(long, default_value = "address_raw")]
+    address_column: String,
+
+    /// Cache directory; Places results go in places_search/ and
+    /// places_details/ inside it
+    #[arg(short, long, default_value = "data/04_feature/geocode_cache")]
+    cache_dir: PathBuf,
+
+    /// Max concurrent API requests
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
+    concurrency: u32,
+
+    /// Max requests started per second
+    #[arg(long, default_value_t = 40, value_parser = clap::value_parser!(u32).range(1..))]
+    qps: u32,
+
+    /// Max API requests to make in each step, searches and details (for
+    /// testing; 0 = unlimited)
+    #[arg(long, default_value_t = 0)]
+    max_requests: usize,
+
+    /// Country code sent as regionCode, lower-cased (NZ is sent as "nz").
+    /// Omit to send none. Also settable as GEOCODER_COUNTRY.
+    #[arg(long, env = "GEOCODER_COUNTRY")]
+    country: Option<String>,
+
+    /// Search-area bias as S,W,N,E in decimal degrees (a rectangle, soft: it
+    /// ranks places inside it higher but does not exclude others). A value in
+    /// --bias-column overrides it per row.
+    #[arg(long, allow_hyphen_values = true)]
+    bias: Option<Bounds>,
+
+    /// Column holding a per-row bias in the same S,W,N,E format
+    #[arg(long)]
+    bias_column: Option<String>,
+
+    /// Show the counts and the estimated cost without making API calls
+    #[arg(long)]
+    dry_run: bool,
+
+    /// With --dry-run, list every query that would be searched (otherwise the first 20)
+    #[arg(long)]
+    verbose: bool,
+
+    /// Send requests here instead of places.googleapis.com/v1 (for tests
+    /// against a fake server)
+    #[arg(long, env = "GEOCODER_API_BASE_URL", hide = true)]
+    api_base_url: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Geocode addresses: fetch from Google API, save full JSON to cache
     Geocode(GeocodeArgs),
+
+    /// Find businesses by name with the Places API: Text Search for the place,
+    /// then Place Details for it, both cached
+    Places(PlacesArgs),
+
+    /// Extract fields from cached Places results into a Parquet file with the
+    /// same columns as `extract`
+    ExtractPlaces {
+        /// Input queries: a .csv or .parquet file, as given to `places`
+        #[arg(short, long, default_value = "data/04_feature/addresses_to_geocode.csv")]
+        input: PathBuf,
+
+        /// Name of the column holding the text query
+        #[arg(long, default_value = "address_raw")]
+        address_column: String,
+
+        /// Cache directory, as given to `places`
+        #[arg(short, long, default_value = "data/04_feature/geocode_cache")]
+        cache_dir: PathBuf,
+
+        /// Output Parquet file
+        #[arg(short, long, default_value = "data/04_feature/places_addresses.parquet")]
+        output: PathBuf,
+
+        /// The `places --country` the queries were searched with. It is part
+        /// of the cache key, so it must match. Also settable as GEOCODER_COUNTRY.
+        #[arg(long, env = "GEOCODER_COUNTRY")]
+        country: Option<String>,
+
+        /// The `places --bias` the queries were searched with
+        #[arg(long, allow_hyphen_values = true)]
+        bias: Option<Bounds>,
+
+        /// The `places --bias-column` the queries were searched with
+        #[arg(long)]
+        bias_column: Option<String>,
+    },
 
     /// Extract fields from cached JSON responses into a Parquet file
     Extract {
@@ -147,6 +242,15 @@ async fn main() -> anyhow::Result<ExitCode> {
         Commands::Geocode(args) => {
             return Ok(ExitCode::from(cmd_geocode(args).await?));
         }
+        Commands::Places(args) => {
+            return Ok(ExitCode::from(cmd_places(args).await?));
+        }
+        Commands::ExtractPlaces { input, address_column, cache_dir, output, country, bias, bias_column } => {
+            let rows = input::read_rows(&input, &address_column, bias_column.as_deref(), bias)?;
+            let params = RequestParams::new(country.as_deref());
+            let records = extract::extract_places(rows, &cache_dir, &output, &params)?;
+            report_extract(&records);
+        }
         Commands::Extract { input, address_column, cache_dir, output, country, bounds, bounds_column } => {
             let rows = input::read_rows(&input, &address_column, bounds_column.as_deref(), bounds)?;
             cmd_extract(rows, cache_dir, output, country)?;
@@ -196,6 +300,28 @@ fn address_listing(addresses: &[&str], verbose: bool) -> Vec<String> {
         ));
     }
     lines
+}
+
+/// What a dry run of `places` prints: the searches (free) and the details
+/// calls (billed) still to make. Details are only known for searches already
+/// cached; each search still to run may find one more.
+fn places_preflight(unique: usize, searches: usize, details: usize) -> String {
+    let cost = |n: usize| n as f64 * places::DETAILS_USD_PER_1000 / 1000.0;
+    let free = places::DETAILS_FREE_PER_MONTH;
+    format!(
+        "Unique queries:     {}\nSearches cached:    {}\nSearches to fetch:  {} (Text Search, IDs only: free)\nDetails to fetch:   {} known, up to {} more once the searches have run\nEstimated cost:     USD {:.2} to USD {:.2} (Place Details Essentials, USD {} per 1,000, before the {} free calls a month; USD {:.2} to USD {:.2} if none of them are used up)",
+        unique,
+        unique - searches,
+        searches,
+        details,
+        searches,
+        cost(details),
+        cost(details + searches),
+        places::DETAILS_USD_PER_1000,
+        free,
+        cost(details.saturating_sub(free)),
+        cost((details + searches).saturating_sub(free)),
+    )
 }
 
 /// Exit code of a clean run.
@@ -307,6 +433,13 @@ async fn cmd_geocode(args: GeocodeArgs) -> anyhow::Result<u8> {
         summary.not_sent
     );
 
+    report_failures(&summary);
+
+    exit_code(&summary)
+}
+
+/// List the addresses that were tried and have no cache entry.
+fn report_failures(summary: &geocode::BatchSummary) {
     if !summary.failed.is_empty() {
         warn!(
             "Not cached ({}); the next run will retry them:",
@@ -319,7 +452,70 @@ async fn cmd_geocode(args: GeocodeArgs) -> anyhow::Result<u8> {
             warn!("  ... and {} more", summary.failed.len() - MAX_FAILURES_LISTED);
         }
     }
+}
 
+async fn cmd_places(args: PlacesArgs) -> anyhow::Result<u8> {
+    let PlacesArgs {
+        input,
+        address_column,
+        cache_dir,
+        concurrency,
+        qps,
+        max_requests,
+        country,
+        bias,
+        bias_column,
+        dry_run,
+        verbose,
+        api_base_url,
+    } = args;
+    let rows = input::read_rows(&input, &address_column, bias_column.as_deref(), bias)?;
+    let addresses = input::dedup_addresses(rows);
+    info!("Read {} unique queries from {}", addresses.len(), input.display());
+
+    let params = RequestParams::new(country.as_deref());
+    let plan = places::plan(&addresses, &cache_dir, &params);
+    let cap = |n: usize| if max_requests > 0 { n.min(max_requests) } else { n };
+    let (searches, details) = (cap(plan.searches.len()), cap(plan.details.len()));
+
+    println!("{}", places_preflight(plan.unique, searches, details));
+    if max_requests > 0 && (plan.searches.len() > searches || plan.details.len() > details) {
+        println!("(limited to {} requests in each step by --max-requests)", max_requests);
+    }
+
+    if dry_run {
+        println!("DRY RUN: nothing was sent. Queries that would be searched:");
+        let wanted: Vec<&str> = plan.searches.iter().take(searches).map(|a| a.address_clean.as_str()).collect();
+        for line in address_listing(&wanted, verbose) {
+            println!("{}", line);
+        }
+        return Ok(EXIT_OK);
+    }
+
+    if searches == 0 && details == 0 {
+        info!("Nothing to fetch — all queries are cached.");
+        return Ok(EXIT_OK);
+    }
+
+    dotenvy::dotenv().ok();
+    let api_key = std::env::var("GOOGLE_MAPS_API_KEY")
+        .map_err(|_| anyhow::anyhow!("GOOGLE_MAPS_API_KEY not set. Check .env file."))?;
+
+    let mut client = places::PlacesClient::new(api_key, concurrency as usize, qps, country);
+    if let Some(url) = api_base_url {
+        client = client.with_base_url(url);
+    }
+    let max_req = if max_requests > 0 { Some(max_requests) } else { None };
+    let summary = client.run(&addresses, &cache_dir, max_req).await;
+
+    info!(
+        "Places summary: {} details fetched, {} searches found nothing (cached), {} not cached, {} not sent",
+        summary.ok,
+        summary.zero,
+        summary.failed.len(),
+        summary.not_sent
+    );
+    report_failures(&summary);
     exit_code(&summary)
 }
 
@@ -331,7 +527,11 @@ fn cmd_extract(
 ) -> anyhow::Result<()> {
     let params = RequestParams::new(country.as_deref());
     let records = extract::extract_geocoded(rows, &cache_dir, &output, &params)?;
+    report_extract(&records);
+    Ok(())
+}
 
+fn report_extract(records: &[types::GeocodedAddress]) {
     let ok = records.iter().filter(|r| r.geocode_status == "OK").count();
     let zero = records
         .iter()
@@ -346,8 +546,6 @@ fn cmd_extract(
         zero,
         other
     );
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -390,6 +588,38 @@ mod tests {
         assert_eq!(args.bounds_column.as_deref(), Some("b"));
         let err = Cli::try_parse_from(["geocoder", "geocode", "--bounds", "1,2,3"]).err().unwrap().to_string();
         assert!(err.contains("S,W,N,E"), "{err}");
+    }
+
+    #[test]
+    fn places_flags_parse_with_a_negative_bias() {
+        let Commands::Places(args) =
+            Cli::try_parse_from(["geocoder", "places", "--bias", "-41.4,174.6,-41.1,175.2", "--bias-column", "bounds"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected places");
+        };
+        assert_eq!(args.bias.unwrap().to_string(), "-41.4,174.6,-41.1,175.2");
+        assert_eq!((args.concurrency, args.qps), (10, 40));
+        assert!(Cli::try_parse_from(["geocoder", "extract-places", "--bias", "-41.4,174.6"]).is_err());
+    }
+
+    #[test]
+    fn places_preflight_says_searches_are_free_and_prices_details() {
+        let text = places_preflight(5_000, 4_000, 20_000);
+        assert!(text.contains("Searches cached:    1000"), "{text}");
+        assert!(text.contains("Searches to fetch:  4000 (Text Search, IDs only: free)"), "{text}");
+        assert!(text.contains("20000 known, up to 4000 more"), "{text}");
+        // 20,000 at USD 5 per 1,000 is USD 100; with 24,000 it is USD 120.
+        assert!(text.contains("USD 100.00 to USD 120.00"), "{text}");
+        // Past the 10,000 free calls: 10,000 and 14,000 billed.
+        assert!(text.contains("USD 50.00 to USD 70.00 if none"), "{text}");
+    }
+
+    #[test]
+    fn places_preflight_is_free_inside_the_free_calls() {
+        assert!(places_preflight(100, 100, 0).contains("USD 0.00 to USD 0.50"));
+        assert!(places_preflight(100, 100, 0).contains("USD 0.00 to USD 0.00 if none"));
     }
 
     #[test]

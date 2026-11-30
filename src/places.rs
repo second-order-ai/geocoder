@@ -522,9 +522,9 @@ mod tests {
         let one = address("The Warehouse Upper Hutt", None);
         let two = address("Warehouse Upper Hutt Queen St", None);
 
-        client(&addr).run(&[one.clone()], tmp.path(), None).await;
+        client(&addr).run(std::slice::from_ref(&one), tmp.path(), None).await;
         assert_eq!(hits.load(Ordering::SeqCst), 2);
-        client(&addr).run(&[one.clone()], tmp.path(), None).await;
+        client(&addr).run(std::slice::from_ref(&one), tmp.path(), None).await;
         assert_eq!(hits.load(Ordering::SeqCst), 2, "everything cached");
 
         // A new query that finds the same place searches, but does not re-fetch it.
