@@ -3,10 +3,18 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::address::{cache_hash, RequestParams};
 use crate::types::AddressInput;
+
+/// Only a final answer is cached: the address was found, or Google says it
+/// cannot be. Every other status (REQUEST_DENIED, INVALID_REQUEST,
+/// OVER_QUERY_LIMIT, UNKNOWN_ERROR, ...) describes the request or the moment,
+/// not the address, so it must be asked again.
+pub fn is_cacheable_status(status: &str) -> bool {
+    matches!(status, "OK" | "ZERO_RESULTS")
+}
 
 /// Load the cache by checking for `{hash}.json` files matching the given addresses.
 ///
@@ -20,6 +28,7 @@ pub fn load_cache_from_addresses(
     params: &RequestParams,
 ) -> HashMap<String, PathBuf> {
     let mut map = HashMap::new();
+    let mut stale = 0;
 
     if !cache_dir.exists() {
         return map;
@@ -28,9 +37,25 @@ pub fn load_cache_from_addresses(
     for addr in addresses {
         let hash = cache_hash(&addr.dedup_key, params);
         let json_path = cache_dir.join(format!("{}.json", hash));
-        if json_path.exists() {
-            map.insert(addr.dedup_key.clone(), json_path);
+        match fs::read_to_string(&json_path) {
+            Ok(text) => {
+                // Earlier versions cached every response. An error response
+                // (or an unreadable file) is not an answer: fetch it again.
+                let status = serde_json::from_str::<serde_json::Value>(&text)
+                    .ok()
+                    .and_then(|v| v["status"].as_str().map(String::from));
+                if status.as_deref().is_some_and(is_cacheable_status) {
+                    map.insert(addr.dedup_key.clone(), json_path);
+                } else {
+                    stale += 1;
+                }
+            }
+            Err(_) => {}
         }
+    }
+
+    if stale > 0 {
+        warn!("Ignoring {} cached error responses from an earlier run; they will be fetched again", stale);
     }
 
     info!(
@@ -286,6 +311,30 @@ mod tests {
 
         let found = load_cache_from_addresses(&[a], &cache_dir, &RequestParams::new(None));
         assert_eq!(found.len(), 1);
+    }
+
+    #[test]
+    fn load_ignores_cached_error_responses_and_unreadable_files() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let none = RequestParams::default();
+        let cases = [
+            ("17 Example Drive", fake_google_response("OK", "x", -43.5, 172.6).to_string(), true),
+            ("1 Nowhere St", json!({"results": [], "status": "ZERO_RESULTS"}).to_string(), true),
+            ("2 Denied St", json!({"results": [], "status": "REQUEST_DENIED"}).to_string(), false),
+            ("3 Limit St", json!({"results": [], "status": "OVER_QUERY_LIMIT"}).to_string(), false),
+            ("4 Corrupt St", "{not json".to_string(), false),
+        ];
+        fs::create_dir_all(&cache_dir).unwrap();
+        for (raw, body, _) in &cases {
+            let a = addr(raw);
+            fs::write(cache_dir.join(format!("{}.json", cache_hash(&a.dedup_key, &none))), body).unwrap();
+        }
+
+        for (raw, _, cached) in &cases {
+            let found = load_cache_from_addresses(&[addr(raw)], &cache_dir, &none);
+            assert_eq!(found.len() == 1, *cached, "{raw}");
+        }
     }
 
     // ── clear_cache ───────────────────────────────────────────────────

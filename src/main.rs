@@ -6,7 +6,6 @@ mod types;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use tracing::{info, warn};
@@ -14,6 +13,9 @@ use tracing_subscriber::EnvFilter;
 
 use crate::address::{clean_address, dedup_key, RequestParams};
 use crate::types::AddressInput;
+
+/// How many failed addresses to list individually in the summary.
+const MAX_FAILURES_LISTED: usize = 20;
 
 #[derive(Parser)]
 #[command(name = "geocoder", about = "Geocode addresses via Google Maps API")]
@@ -35,8 +37,8 @@ enum Commands {
         cache_dir: PathBuf,
 
         /// Max concurrent API requests
-        #[arg(long, default_value_t = 5)]
-        concurrency: usize,
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
+        concurrency: u32,
 
         /// Max API requests to make (for testing; 0 = unlimited)
         #[arg(long, default_value_t = 0)]
@@ -169,7 +171,7 @@ fn read_and_dedup_addresses(input: &PathBuf) -> anyhow::Result<Vec<AddressInput>
 async fn cmd_geocode(
     input: PathBuf,
     cache_dir: PathBuf,
-    concurrency: usize,
+    concurrency: u32,
     max_requests: usize,
     country: Option<String>,
     dry_run: bool,
@@ -230,34 +232,38 @@ async fn cmd_geocode(
         .map(|a| (a.address_raw.clone(), a.address_clean.clone(), a.dedup_key.clone()))
         .collect();
 
-    // Geocode concurrently via batch method
-    let client = Arc::new(geocode::GeocoderClient::new(api_key, concurrency, country));
+    // Geocode via the batch method
+    let client = geocode::GeocoderClient::new(api_key, concurrency as usize, country);
     let max_req = if max_requests > 0 { Some(max_requests) } else { None };
-    let results = client.geocode_batch(batch_input, &cache_dir, max_req).await;
-
-    // Summarise results
-    let ok = results.iter().filter(|r| r.json["status"] == "OK").count();
-    let zero = results.iter().filter(|r| r.json["status"] == "ZERO_RESULTS").count();
-    let errors: Vec<&geocode::GeocodeResult> = results
-        .iter()
-        .filter(|r| r.json["status"] != "OK" && r.json["status"] != "ZERO_RESULTS")
-        .collect();
+    let summary = client.geocode_batch(batch_input, &cache_dir, max_req).await;
 
     info!(
-        "Geocode summary: {} OK, {} ZERO_RESULTS, {} errors out of {} total",
-        ok,
-        zero,
-        errors.len(),
-        results.len()
+        "Geocode summary: {} OK, {} ZERO_RESULTS (both cached), {} not cached, {} not sent",
+        summary.ok,
+        summary.zero,
+        summary.failed.len(),
+        summary.not_sent
     );
 
-    if !errors.is_empty() {
-        warn!("Failed addresses ({}):", errors.len());
-        for r in &errors {
-            let status = r.json["status"].as_str().unwrap_or("UNKNOWN");
-            let msg = r.json["error_message"].as_str().unwrap_or("(no message)");
-            warn!("  [{}] {} — {}", status, r.address_raw, msg);
+    if !summary.failed.is_empty() {
+        warn!(
+            "Not cached ({}); the next run will retry them:",
+            summary.failed.len()
+        );
+        for f in summary.failed.iter().take(MAX_FAILURES_LISTED) {
+            warn!("  [{}] {} — {}", f.status, f.address_raw, f.message);
         }
+        if summary.failed.len() > MAX_FAILURES_LISTED {
+            warn!("  ... and {} more", summary.failed.len() - MAX_FAILURES_LISTED);
+        }
+    }
+
+    if let Some(message) = summary.denied {
+        anyhow::bail!(
+            "REQUEST_DENIED: {} (stopped; {} addresses not sent)",
+            message,
+            summary.not_sent
+        );
     }
 
     Ok(())
