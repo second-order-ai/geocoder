@@ -3,6 +3,7 @@ mod cache;
 mod extract;
 mod geocode;
 mod input;
+mod pacer;
 mod types;
 
 use std::path::PathBuf;

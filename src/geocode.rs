@@ -5,12 +5,11 @@ use std::time::Duration;
 use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use serde_json::Value;
-use tokio::sync::Mutex;
-use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 use crate::address::{Bounds, RequestParams};
 use crate::cache;
+use crate::pacer::Pacer;
 use crate::types::AddressInput;
 
 const GOOGLE_GEOCODE_URL: &str = "https://maps.googleapis.com/maps/api/geocode/json";
@@ -72,12 +71,7 @@ pub struct GeocoderClient {
     params: RequestParams,
     client: Client,
     concurrency: usize,
-    /// Minimum gap between two requests: one second divided by the QPS limit.
-    min_gap: Duration,
-    /// Earliest time the next request may be sent. Each request claims the
-    /// slot and moves it on by `min_gap`, so requests leave evenly spaced
-    /// however many are waiting.
-    next_slot: Mutex<Instant>,
+    pacer: Pacer,
     base_url: String,
     /// First retry waits twice this, then four times, and so on.
     retry_base: Duration,
@@ -137,8 +131,7 @@ impl GeocoderClient {
                 .build()
                 .expect("failed to build HTTP client"),
             concurrency,
-            min_gap: Duration::from_secs(1) / qps,
-            next_slot: Mutex::new(Instant::now()),
+            pacer: Pacer::new(qps),
             base_url: GOOGLE_GEOCODE_URL.to_string(),
             retry_base: Duration::from_millis(500),
             fatal: OnceLock::new(),
@@ -156,17 +149,6 @@ impl GeocoderClient {
     fn with_retry_base(mut self, retry_base: Duration) -> Self {
         self.retry_base = retry_base;
         self
-    }
-
-    /// Wait for this request's turn under the QPS limit.
-    async fn wait_for_slot(&self) {
-        let slot = {
-            let mut next = self.next_slot.lock().await;
-            let slot = (*next).max(Instant::now());
-            *next = slot + self.min_gap;
-            slot
-        };
-        tokio::time::sleep_until(slot).await;
     }
 
     /// Geocode a single address via the Google Maps Geocoding API.
@@ -197,7 +179,7 @@ impl GeocoderClient {
             }
             // Every request counts against the limit, retries included. The
             // wait can be long, so look again before sending.
-            self.wait_for_slot().await;
+            self.pacer.wait().await;
             if self.fatal.get().is_some() {
                 return Ok(None);
             }
@@ -321,7 +303,7 @@ impl GeocoderClient {
 
         info!(
             "Starting batch geocoding: {} addresses (concurrency {}, at most {:?} between requests)",
-            total, self.concurrency, self.min_gap
+            total, self.concurrency, self.pacer.min_gap
         );
 
         let mut outcomes = stream::iter(addresses.into_iter().take(total))
