@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::address::RequestParams;
+use crate::address::{Bounds, RequestParams};
 use crate::types::AddressInput;
 
 /// How many failed addresses to list individually in the summary.
@@ -57,6 +57,16 @@ struct GeocodeArgs {
     #[arg(long, env = "GEOCODER_COUNTRY")]
     country: Option<String>,
 
+    /// Viewport bias as S,W,N,E in decimal degrees (south latitude, west
+    /// longitude, north latitude, east longitude). Soft: results outside it
+    /// are still returned. A value in --bounds-column overrides it per row.
+    #[arg(long, allow_hyphen_values = true)]
+    bounds: Option<Bounds>,
+
+    /// Column holding a per-row viewport bias in the same S,W,N,E format
+    #[arg(long)]
+    bounds_column: Option<String>,
+
     /// Show the counts and the estimated cost without making API calls
     #[arg(long)]
     dry_run: bool,
@@ -99,6 +109,15 @@ enum Commands {
         /// GEOCODER_COUNTRY.
         #[arg(long, env = "GEOCODER_COUNTRY")]
         country: Option<String>,
+
+        /// The `geocode --bounds` the addresses were geocoded with. It is part
+        /// of the cache key, so it must match.
+        #[arg(long, allow_hyphen_values = true)]
+        bounds: Option<Bounds>,
+
+        /// The `geocode --bounds-column` the addresses were geocoded with
+        #[arg(long)]
+        bounds_column: Option<String>,
     },
 
     /// Delete all cached responses (for testing)
@@ -124,8 +143,9 @@ async fn main() -> anyhow::Result<ExitCode> {
         Commands::Geocode(args) => {
             return Ok(ExitCode::from(cmd_geocode(args).await?));
         }
-        Commands::Extract { input, address_column, cache_dir, output, country } => {
-            cmd_extract(input, address_column, cache_dir, output, country)?;
+        Commands::Extract { input, address_column, cache_dir, output, country, bounds, bounds_column } => {
+            let rows = input::read_rows(&input, &address_column, bounds_column.as_deref(), bounds)?;
+            cmd_extract(rows, cache_dir, output, country)?;
         }
         Commands::ClearCache { cache_dir } => {
             cache::clear_cache(&cache_dir)?;
@@ -207,12 +227,15 @@ async fn cmd_geocode(args: GeocodeArgs) -> anyhow::Result<u8> {
         qps,
         max_requests,
         country,
+        bounds,
+        bounds_column,
         dry_run,
         verbose,
         api_base_url,
     } = args;
     // Read and dedup addresses
-    let addresses = input::dedup_addresses(input::read_addresses(&input, &address_column)?);
+    let rows = input::read_rows(&input, &address_column, bounds_column.as_deref(), bounds)?;
+    let addresses = input::dedup_addresses(rows);
     info!("Read {} unique addresses from {}", addresses.len(), input.display());
 
     // Load cache — use address-based lookup (robust against corrupt manifests)
@@ -222,7 +245,7 @@ async fn cmd_geocode(args: GeocodeArgs) -> anyhow::Result<u8> {
     // Filter to uncached
     let to_geocode: Vec<&AddressInput> = addresses
         .iter()
-        .filter(|a| !cached.contains_key(&a.dedup_key))
+        .filter(|a| !cached.contains_key(&a.cache_hash(&params)))
         .collect();
 
     let total_to_geocode = if max_requests > 0 {
@@ -262,12 +285,7 @@ async fn cmd_geocode(args: GeocodeArgs) -> anyhow::Result<u8> {
     let api_key = std::env::var("GOOGLE_MAPS_API_KEY")
         .map_err(|_| anyhow::anyhow!("GOOGLE_MAPS_API_KEY not set. Check .env file."))?;
 
-    // Build (raw, clean, dedup_key) triples for the batch
-    let batch_input: Vec<(String, String, String)> = to_geocode
-        .iter()
-        .take(total_to_geocode)
-        .map(|a| (a.address_raw.clone(), a.address_clean.clone(), a.dedup_key.clone()))
-        .collect();
+    let batch_input: Vec<AddressInput> = to_geocode.iter().take(total_to_geocode).map(|a| (*a).clone()).collect();
 
     // Geocode via the batch method
     let mut client = geocode::GeocoderClient::new(api_key, concurrency as usize, qps, country);
@@ -302,14 +320,13 @@ async fn cmd_geocode(args: GeocodeArgs) -> anyhow::Result<u8> {
 }
 
 fn cmd_extract(
-    input: PathBuf,
-    address_column: String,
+    rows: Vec<types::Row>,
     cache_dir: PathBuf,
     output: PathBuf,
     country: Option<String>,
 ) -> anyhow::Result<()> {
     let params = RequestParams::new(country.as_deref());
-    let records = extract::extract_from_input(&input, &address_column, &cache_dir, &output, &params)?;
+    let records = extract::extract_geocoded(rows, &cache_dir, &output, &params)?;
 
     let ok = records.iter().filter(|r| r.geocode_status == "OK").count();
     let zero = records
@@ -354,6 +371,21 @@ mod tests {
             panic!("expected geocode");
         };
         assert_eq!((args.concurrency, args.qps), (10, 40));
+    }
+
+    #[test]
+    fn bounds_flag_is_parsed_and_a_bad_one_is_rejected() {
+        let Commands::Geocode(args) =
+            Cli::try_parse_from(["geocoder", "geocode", "--bounds", "-41.4,174.6,-41.1,175.2", "--bounds-column", "b"])
+                .unwrap()
+                .command
+        else {
+            panic!("expected geocode");
+        };
+        assert_eq!(args.bounds.unwrap().to_string(), "-41.4,174.6,-41.1,175.2");
+        assert_eq!(args.bounds_column.as_deref(), Some("b"));
+        let err = Cli::try_parse_from(["geocoder", "geocode", "--bounds", "1,2,3"]).err().unwrap().to_string();
+        assert!(err.contains("S,W,N,E"), "{err}");
     }
 
     #[test]

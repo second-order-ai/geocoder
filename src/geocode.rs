@@ -9,8 +9,9 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
-use crate::address::{cache_hash, RequestParams};
+use crate::address::{Bounds, RequestParams};
 use crate::cache;
+use crate::types::AddressInput;
 
 const GOOGLE_GEOCODE_URL: &str = "https://maps.googleapis.com/maps/api/geocode/json";
 
@@ -90,7 +91,18 @@ pub struct GeocoderClient {
 /// `country` is an ISO 3166-1 alpha-2 code. When present it sets both `region`
 /// (a soft bias) and `components=country:` (a hard filter). When absent neither
 /// is sent and the search is global.
-pub fn build_url(base_url: &str, address: &str, country: Option<&str>, api_key: &str) -> String {
+///
+/// `bounds` is sent as `bounds=S,W|N,E`, a viewport that biases the result
+/// toward that area without excluding anything outside it. See
+/// https://developers.google.com/maps/documentation/geocoding/requests-geocoding
+/// (optional parameters, `bounds`).
+pub fn build_url(
+    base_url: &str,
+    address: &str,
+    country: Option<&str>,
+    bounds: Option<&Bounds>,
+    api_key: &str,
+) -> String {
     let mut url = format!("{}?address={}", base_url, urlencoding::encode(address));
     if let Some(cc) = country {
         let cc = cc.trim();
@@ -101,6 +113,10 @@ pub fn build_url(base_url: &str, address: &str, country: Option<&str>, api_key: 
                 cc.to_uppercase()
             ));
         }
+    }
+    if let Some(b) = bounds {
+        let viewport = format!("{},{}|{},{}", b.south, b.west, b.north, b.east);
+        url.push_str(&format!("&bounds={}", urlencoding::encode(&viewport)));
     }
     url.push_str(&format!("&key={}", api_key));
     url
@@ -159,11 +175,16 @@ impl GeocoderClient {
     /// has stopped because the key was rejected and nothing was sent.
     /// OVER_QUERY_LIMIT and UNKNOWN_ERROR are retried with backoff; any other
     /// status is returned as it is.
-    pub async fn geocode_address(&self, address: &str) -> anyhow::Result<Option<Value>> {
+    pub async fn geocode_address(
+        &self,
+        address: &str,
+        bounds: Option<&Bounds>,
+    ) -> anyhow::Result<Option<Value>> {
         let url = build_url(
             &self.base_url,
             address,
             self.params.country.as_deref(),
+            bounds,
             &self.api_key,
         );
 
@@ -221,12 +242,9 @@ impl GeocoderClient {
     }
 
     /// Geocode one address and cache the answer if it is a final one.
-    async fn geocode_one(
-        &self,
-        (raw, clean, key): (String, String, String),
-        cache_dir: &Path,
-    ) -> Outcome {
-        let json = match self.geocode_address(&clean).await {
+    async fn geocode_one(&self, address: AddressInput, cache_dir: &Path) -> Outcome {
+        let AddressInput { address_raw: raw, address_clean: clean, dedup_key: key, bounds } = address;
+        let json = match self.geocode_address(&clean, bounds.as_ref()).await {
             Ok(Some(json)) => json,
             Ok(None) => return Outcome::NotSent,
             Err(e) => {
@@ -252,8 +270,9 @@ impl GeocoderClient {
             });
         }
 
-        let hash = cache_hash(&key, &self.params);
-        if let Err(e) = cache::save_response(cache_dir, &key, &hash, &raw, &json, &self.params) {
+        let params = self.params.with_bounds(bounds);
+        let hash = crate::address::cache_hash(&key, &params);
+        if let Err(e) = cache::save_response(cache_dir, &key, &hash, &raw, &json, &params) {
             // We paid for this answer and cannot keep it. Every further
             // request would do the same, so stop.
             let message = format!("could not write the cache: {e}");
@@ -276,7 +295,7 @@ impl GeocoderClient {
 
     /// Geocode a batch of addresses with cache integration.
     ///
-    /// Takes `(address_raw, address_clean, dedup_key)` triples. At most
+    /// Takes the addresses, each asked with its own bounds. At most
     /// `concurrency` requests are in flight, and the next address is only
     /// started when one finishes. Each final response (OK or ZERO_RESULTS) is
     /// saved to the cache directory immediately after receipt; other responses
@@ -287,7 +306,7 @@ impl GeocoderClient {
     /// REQUEST_DENIED no further request is sent.
     pub async fn geocode_batch(
         &self,
-        addresses: Vec<(String, String, String)>, // (raw, clean, dedup_key)
+        addresses: Vec<AddressInput>,
         cache_dir: &Path,
         max_requests: Option<usize>,
     ) -> BatchSummary {
@@ -414,9 +433,14 @@ mod tests {
             .with_retry_base(Duration::from_millis(1))
     }
 
-    fn batch(n: usize) -> Vec<(String, String, String)> {
+    fn batch(n: usize) -> Vec<AddressInput> {
         (0..n)
-            .map(|i| (format!("raw{i}"), format!("addr{i}"), format!("ADDR{i}")))
+            .map(|i| AddressInput {
+                address_raw: format!("raw{i}"),
+                address_clean: format!("addr{i}"),
+                dedup_key: format!("ADDR{i}"),
+                bounds: None,
+            })
             .collect()
     }
 
@@ -442,7 +466,7 @@ mod tests {
 
         assert_eq!((summary.ok, summary.zero, summary.failed.len()), (1, 1, 0));
         assert_eq!(cached_files(tmp.path()), 2);
-        let hash = cache_hash("ADDR0", &RequestParams::new(Some("NZ")));
+        let hash = crate::address::cache_hash("ADDR0", &RequestParams::new(Some("NZ")));
         let saved: Value =
             serde_json::from_str(&std::fs::read_to_string(tmp.path().join(format!("{hash}.json"))).unwrap()).unwrap();
         assert_eq!(saved["status"], "OK");
@@ -641,7 +665,7 @@ mod tests {
 
     #[test]
     fn url_applies_country_bias_and_filter() {
-        let url = build_url(GOOGLE_GEOCODE_URL, "1 Example Street", Some("SG"), "TEST_KEY");
+        let url = build_url(GOOGLE_GEOCODE_URL, "1 Example Street", Some("SG"), None, "TEST_KEY");
         assert!(url.starts_with("https://maps.googleapis.com/maps/api/geocode/json?address="));
         assert!(url.contains("region=sg"), "region is lowercased: {url}");
         assert!(url.contains("components=country:SG"), "filter is uppercased: {url}");
@@ -651,7 +675,7 @@ mod tests {
 
     #[test]
     fn url_without_country_searches_globally() {
-        let url = build_url(GOOGLE_GEOCODE_URL, "1 Example Street", None, "TEST_KEY");
+        let url = build_url(GOOGLE_GEOCODE_URL, "1 Example Street", None, None, "TEST_KEY");
         assert!(!url.contains("region="));
         assert!(!url.contains("components="));
     }
@@ -660,7 +684,46 @@ mod tests {
     fn url_treats_blank_country_as_absent() {
         // An empty --country must not emit `components=country:`, which would
         // filter out every result and read as "address not found".
-        let url = build_url(GOOGLE_GEOCODE_URL, "1 Example Street", Some("  "), "TEST_KEY");
+        let url = build_url(GOOGLE_GEOCODE_URL, "1 Example Street", Some("  "), None, "TEST_KEY");
         assert!(!url.contains("components="));
+    }
+
+    #[test]
+    fn url_without_bounds_has_no_bounds_parameter() {
+        let url = build_url(GOOGLE_GEOCODE_URL, "1 Example Street", Some("NZ"), None, "TEST_KEY");
+        assert!(!url.contains("bounds"), "{url}");
+    }
+
+    #[test]
+    fn url_sends_bounds_as_a_south_west_pipe_north_east_viewport() {
+        let b: Bounds = "-41.4,174.6,-41.1,175.2".parse().unwrap();
+        let url = build_url(GOOGLE_GEOCODE_URL, "1 Example Street", Some("NZ"), Some(&b), "TEST_KEY");
+        assert!(url.contains("&bounds=-41.4%2C174.6%7C-41.1%2C175.2&"), "{url}");
+    }
+
+    #[tokio::test]
+    async fn bounds_are_sent_cached_under_their_own_key_and_recorded() {
+        let (url, hits) = fake_server(|_, line| {
+            if line.contains("bounds=-41.4%2C174.6%7C-41.1%2C175.2") { ok_body("Wellington") } else { ok_body("elsewhere") }
+        })
+        .await;
+        let tmp = TempDir::new().unwrap();
+        let wellington: Bounds = "-41.4,174.6,-41.1,175.2".parse().unwrap();
+        let mut two = batch(1);
+        two.push(AddressInput { bounds: Some(wellington), ..batch(1).remove(0) });
+
+        let summary = client(url, 2).geocode_batch(two, tmp.path(), None).await;
+
+        assert_eq!(summary.ok, 2);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "same address, two bounds, two requests");
+        let nz = RequestParams::new(Some("NZ"));
+        let read = |p: &RequestParams| -> Value {
+            let path = tmp.path().join(format!("{}.json", crate::address::cache_hash("ADDR0", p)));
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        };
+        let biased = read(&nz.with_bounds(Some(wellington)));
+        assert_eq!(biased["results"][0]["formatted_address"], "Wellington");
+        assert_eq!(biased["_request"]["bounds"], "-41.4,174.6,-41.1,175.2");
+        assert_eq!(read(&nz)["results"][0]["formatted_address"], "elsewhere");
     }
 }

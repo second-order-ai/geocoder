@@ -1,5 +1,15 @@
 use serde::{Deserialize, Serialize};
 
+use crate::address::{cache_hash, Bounds, RequestParams};
+
+/// One input row that has an address: the address exactly as given, and the
+/// bounds that apply to it (the row's own, else the flag's).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub address_raw: String,
+    pub bounds: Option<Bounds>,
+}
+
 /// A raw address record read from the input CSV.
 #[derive(Debug, Clone)]
 pub struct AddressInput {
@@ -9,6 +19,20 @@ pub struct AddressInput {
     pub address_clean: String,
     /// Deduplication key (upper-cased clean address).
     pub dedup_key: String,
+    /// Viewport bias for this address.
+    pub bounds: Option<Bounds>,
+}
+
+impl AddressInput {
+    /// The request parameters for this address: the run's, plus its bounds.
+    pub fn params(&self, run: &RequestParams) -> RequestParams {
+        run.with_bounds(self.bounds)
+    }
+
+    /// Cache file name (without `.json`) of this address under the run's parameters.
+    pub fn cache_hash(&self, run: &RequestParams) -> String {
+        cache_hash(&self.dedup_key, &self.params(run))
+    }
 }
 
 /// One output row: an input address and what the cache says about it.
@@ -51,4 +75,8 @@ pub struct GeocodedAddress {
     pub administrative_area_level_1: Option<String>,
     pub postal_code: Option<String>,
     pub country: Option<String>,
+    /// The bounds the address was asked with, in `S,W,N,E` form. Null for none.
+    pub bounds: Option<String>,
+    /// Where the row came from: `geocoding` or `places`.
+    pub source: String,
 }

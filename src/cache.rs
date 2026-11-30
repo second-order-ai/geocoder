@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use tracing::{debug, info, warn};
 
-use crate::address::{cache_hash, RequestParams};
+use crate::address::RequestParams;
 use crate::types::AddressInput;
 
 /// Only a final answer is cached: the address was found, or Google says it
@@ -20,8 +20,9 @@ pub fn is_cacheable_status(status: &str) -> bool {
 ///
 /// This bypasses the `_manifest.csv` file entirely, making it robust against
 /// corruption from concurrent writes. For each address, we compute the
-/// `cache_hash` of the dedup key and the request parameters, and check if the
-/// corresponding JSON file exists.
+/// `cache_hash` of the dedup key and the request parameters (the run's, plus
+/// the address's bounds), and check if the corresponding JSON file exists. The
+/// map is keyed by that hash, since one dedup key can have several.
 pub fn load_cache_from_addresses(
     addresses: &[AddressInput],
     cache_dir: &Path,
@@ -35,7 +36,7 @@ pub fn load_cache_from_addresses(
     }
 
     for addr in addresses {
-        let hash = cache_hash(&addr.dedup_key, params);
+        let hash = addr.cache_hash(params);
         let json_path = cache_dir.join(format!("{}.json", hash));
         if let Ok(text) = fs::read_to_string(&json_path) {
             // Earlier versions cached every response. An error response
@@ -44,7 +45,7 @@ pub fn load_cache_from_addresses(
                 .ok()
                 .and_then(|v| v["status"].as_str().map(String::from));
             if status.as_deref().is_some_and(is_cacheable_status) {
-                map.insert(addr.dedup_key.clone(), json_path);
+                map.insert(hash, json_path);
             } else {
                 stale += 1;
             }
@@ -141,6 +142,7 @@ fn csv_escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::address::cache_hash;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -303,6 +305,7 @@ mod tests {
             address_raw: "x".into(),
             address_clean: "x".into(),
             dedup_key: "X".into(),
+            bounds: None,
         }];
         assert!(load_cache_from_addresses(&addrs, &tmp.path().join("nope"), &RequestParams::default()).is_empty());
     }
@@ -312,6 +315,7 @@ mod tests {
             address_raw: raw.into(),
             address_clean: raw.into(),
             dedup_key: crate::address::dedup_key(raw),
+            bounds: None,
         }
     }
 
@@ -329,6 +333,26 @@ mod tests {
         assert_eq!(found(&nz), 1);
         assert_eq!(found(&RequestParams::new(None)), 0, "NZ entry must not answer a global run");
         assert_eq!(found(&RequestParams::new(Some("SG"))), 0);
+    }
+
+    #[test]
+    fn load_keeps_one_entry_per_address_and_bounds() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let run = RequestParams::new(Some("NZ"));
+        let (plain, wellington) = (addr("17 Example Drive"), AddressInput {
+            bounds: Some("-41.4,174.6,-41.1,175.2".parse().unwrap()),
+            ..addr("17 Example Drive")
+        });
+        let resp = fake_google_response("OK", "x", -43.5, 172.6);
+        let p = wellington.params(&run);
+        save_response(&cache_dir, &wellington.dedup_key, &cache_hash(&wellington.dedup_key, &p), "r", &resp, &p).unwrap();
+
+        let found = |a: &AddressInput| load_cache_from_addresses(std::slice::from_ref(a), &cache_dir, &run).len();
+        assert_eq!(found(&wellington), 1);
+        assert_eq!(found(&plain), 0, "an answer for Wellington must not answer an unbiased run");
+        let saved = read_json(&cache_dir.join(format!("{}.json", wellington.cache_hash(&run))));
+        assert_eq!(saved["_request"]["bounds"], "-41.4,174.6,-41.1,175.2");
     }
 
     #[test]

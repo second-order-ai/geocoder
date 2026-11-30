@@ -8,8 +8,8 @@ use arrow::datatypes::DataType;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ProjectionMask;
 
-use crate::address::{clean_address, dedup_key};
-use crate::types::AddressInput;
+use crate::address::{clean_address, dedup_key, Bounds};
+use crate::types::{AddressInput, Row};
 
 /// Locate a column by NAME (ignoring case and padding).
 ///
@@ -32,23 +32,47 @@ fn find_column<'a>(names: impl IntoIterator<Item = &'a str> + Clone, wanted: &st
         })
 }
 
-/// Read the values of one column of a CSV or Parquet file, chosen by the file
-/// extension (`.parquet`, otherwise CSV). Values come back in file order,
-/// duplicates included. Null, empty and whitespace-only values are skipped,
-/// as are values that clean to nothing (such as `,.-`).
-pub fn read_addresses(path: &Path, column: &str) -> anyhow::Result<Vec<String>> {
+/// Read the rows of a CSV or Parquet file, chosen by the file extension
+/// (`.parquet`, otherwise CSV), in file order, duplicates included. Null,
+/// empty and whitespace-only addresses are skipped, as are addresses that
+/// clean to nothing (such as `,.-`).
+///
+/// A row's bounds come from `bounds_column` when it has a value there, else
+/// `default_bounds`. A value that is not `S,W,N,E` stops the run, naming the
+/// address: a typo would otherwise bias that address to the wrong place and
+/// still be billed.
+pub fn read_rows(
+    path: &Path,
+    address_column: &str,
+    bounds_column: Option<&str>,
+    default_bounds: Option<Bounds>,
+) -> anyhow::Result<Vec<Row>> {
     let is_parquet = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("parquet"));
-    let values = if is_parquet {
-        read_parquet_column(path, column)?
-    } else {
-        read_csv_column(path, column)?
+    let read = |column: &str| {
+        if is_parquet { read_parquet_column(path, column) } else { read_csv_column(path, column) }
     };
-    Ok(values
-        .into_iter()
-        .filter(|v| !clean_address(v).is_empty())
-        .collect())
+    let addresses = read(address_column)?;
+    let own_bounds = match bounds_column {
+        Some(column) => read(column)?,
+        None => vec![String::new(); addresses.len()],
+    };
+
+    let mut rows = Vec::new();
+    for (address, own) in addresses.into_iter().zip(own_bounds) {
+        if clean_address(&address).is_empty() {
+            continue;
+        }
+        let bounds = match own.trim() {
+            "" => default_bounds,
+            text => Some(text.parse::<Bounds>().map_err(|e| {
+                anyhow::anyhow!("row '{}': {} (column '{}')", address, e, bounds_column.unwrap_or_default())
+            })?),
+        };
+        rows.push(Row { address_raw: address, bounds });
+    }
+    Ok(rows)
 }
 
 fn read_csv_column(path: &Path, column: &str) -> anyhow::Result<Vec<String>> {
@@ -89,18 +113,20 @@ fn read_parquet_column(path: &Path, column: &str) -> anyhow::Result<Vec<String>>
     Ok(values)
 }
 
-/// Clean and deduplicate addresses by dedup key, keeping the first raw form
-/// seen of each and the order of first appearance.
-pub fn dedup_addresses(raws: Vec<String>) -> Vec<AddressInput> {
+/// Clean and deduplicate rows by (dedup key, bounds), keeping the first raw
+/// form seen of each and the order of first appearance. The same address with
+/// different bounds is a different request, so it is kept.
+pub fn dedup_addresses(rows: Vec<Row>) -> Vec<AddressInput> {
     let mut seen = HashSet::new();
     let mut addresses = Vec::new();
-    for raw in raws {
-        let key = dedup_key(&raw);
-        if seen.insert(key.clone()) {
+    for Row { address_raw, bounds } in rows {
+        let key = dedup_key(&address_raw);
+        if seen.insert((key.clone(), bounds.map(|b| b.to_string()))) {
             addresses.push(AddressInput {
-                address_clean: clean_address(&raw),
-                address_raw: raw,
+                address_clean: clean_address(&address_raw),
+                address_raw,
                 dedup_key: key,
+                bounds,
             });
         }
     }
@@ -117,6 +143,11 @@ mod tests {
     use arrow::record_batch::RecordBatch;
     use parquet::arrow::ArrowWriter;
     use tempfile::TempDir;
+
+    /// The addresses of a file without bounds, as the old reader returned them.
+    fn read_addresses(path: &Path, column: &str) -> anyhow::Result<Vec<String>> {
+        Ok(read_rows(path, column, None, None)?.into_iter().map(|r| r.address_raw).collect())
+    }
 
     // ── find_column ───────────────────────────────────────────────────
 
@@ -259,15 +290,100 @@ mod tests {
         assert!(err.contains("must be a string column"), "{err}");
     }
 
+    // ── bounds ────────────────────────────────────────────────────────
+
+    const WELLINGTON: &str = "-41.4,174.6,-41.1,175.2";
+    const AUCKLAND: &str = "-37.2,174.4,-36.6,175.1";
+
+    fn bounds(text: &str) -> Option<Bounds> {
+        Some(text.parse().unwrap())
+    }
+
+    #[test]
+    fn csv_row_bounds_override_the_default_and_blank_uses_it() {
+        let tmp = TempDir::new().unwrap();
+        let path = write_csv(
+            tmp.path(),
+            &format!("address_raw,bounds\nA St,\"{AUCKLAND}\"\nB St,\nC St,   \n,\"{AUCKLAND}\"\n"),
+        );
+
+        let rows = read_rows(&path, "address_raw", Some("bounds"), bounds(WELLINGTON)).unwrap();
+
+        let got: Vec<_> = rows.iter().map(|r| (r.address_raw.as_str(), r.bounds)).collect();
+        assert_eq!(got, [("A St", bounds(AUCKLAND)), ("B St", bounds(WELLINGTON)), ("C St", bounds(WELLINGTON))]);
+    }
+
+    #[test]
+    fn without_a_bounds_column_every_row_gets_the_default() {
+        let tmp = TempDir::new().unwrap();
+        let path = write_csv(tmp.path(), "address_raw\nA St\n");
+        assert_eq!(read_rows(&path, "address_raw", None, None).unwrap()[0].bounds, None);
+        assert_eq!(read_rows(&path, "address_raw", None, bounds(WELLINGTON)).unwrap()[0].bounds, bounds(WELLINGTON));
+    }
+
+    #[test]
+    fn a_bad_bounds_value_stops_the_run_naming_the_address() {
+        let tmp = TempDir::new().unwrap();
+        let path = write_csv(tmp.path(), "address_raw,bounds\nA St,\"-41.4,174.6\"\n");
+
+        let err = read_rows(&path, "address_raw", Some("bounds"), None).unwrap_err().to_string();
+
+        assert!(err.contains("'A St'") && err.contains("four numbers") && err.contains("'bounds'"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_bounds_column_errors_and_lists_what_was_found() {
+        let tmp = TempDir::new().unwrap();
+        let path = write_csv(tmp.path(), "address_raw\nA St\n");
+        let err = read_rows(&path, "address_raw", Some("bounds"), None).unwrap_err().to_string();
+        assert!(err.contains("no 'bounds' column") && err.contains("address_raw"), "{err}");
+    }
+
+    #[test]
+    fn parquet_bounds_column_is_read_with_nulls_as_no_override() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("in.parquet");
+        write_parquet(
+            &path,
+            vec![
+                ("address_raw", Arc::new(LargeStringArray::from(vec!["A St", "B St"]))),
+                ("bounds", Arc::new(LargeStringArray::from(vec![Some(AUCKLAND), None]))),
+            ],
+        );
+
+        let rows = read_rows(&path, "address_raw", Some("bounds"), bounds(WELLINGTON)).unwrap();
+
+        assert_eq!(rows.iter().map(|r| r.bounds).collect::<Vec<_>>(), [bounds(AUCKLAND), bounds(WELLINGTON)]);
+    }
+
     // ── dedup_addresses ───────────────────────────────────────────────
+
+    fn rows(raws: &[&str]) -> Vec<Row> {
+        raws.iter().map(|r| Row { address_raw: r.to_string(), bounds: None }).collect()
+    }
 
     #[test]
     fn dedup_keeps_first_raw_form_in_first_seen_order() {
-        let raws = ["B Street", "a street,", "A  Street", "b street"].map(String::from).to_vec();
-        let got = dedup_addresses(raws);
+        let got = dedup_addresses(rows(&["B Street", "a street,", "A  Street", "b street"]));
         let raw: Vec<_> = got.iter().map(|a| a.address_raw.as_str()).collect();
         assert_eq!(raw, ["B Street", "a street,"]);
         assert_eq!(got[1].address_clean, "a street");
         assert_eq!(got[1].dedup_key, "A STREET");
+    }
+
+    #[test]
+    fn dedup_treats_the_same_address_with_different_bounds_as_different() {
+        let row = |raw: &str, b: Option<Bounds>| Row { address_raw: raw.into(), bounds: b };
+        let got = dedup_addresses(vec![
+            row("Queen St", bounds(WELLINGTON)),
+            row("queen st", bounds(AUCKLAND)),
+            row("Queen St.", bounds(WELLINGTON)),
+            row("Queen St", None),
+        ]);
+        let seen: Vec<_> = got.iter().map(|a| (a.address_raw.as_str(), a.bounds)).collect();
+        assert_eq!(
+            seen,
+            [("Queen St", bounds(WELLINGTON)), ("queen st", bounds(AUCKLAND)), ("Queen St", None)]
+        );
     }
 }

@@ -15,69 +15,101 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use tracing::info;
 
-use crate::address::{cache_hash, clean_address, dedup_key, RequestParams};
-use crate::input::read_addresses;
-use crate::types::GeocodedAddress;
+use crate::address::{clean_address, dedup_key, RequestParams};
+use crate::types::{AddressInput, GeocodedAddress, Row};
 
-/// Extract structured fields from cached JSON responses, using the input file
-/// (CSV or Parquet) to reconstruct address → cache hash mappings.
+/// Extract structured fields from cached JSON responses, for the rows of the
+/// input file (see [`crate::input::read_rows`]).
 ///
-/// Writes one row per distinct input `address_raw` (exact string), in order of
-/// first appearance, so the caller can join back on its own column. Raw
-/// addresses that clean to the same dedup key share one cache entry and get
-/// the same result. An address with no cache entry gets a `NOT_CACHED` row.
+/// Writes one row per distinct (`address_raw`, bounds), in order of first
+/// appearance, so the caller can join back on its own columns. Raw addresses
+/// that clean to the same dedup key and have the same bounds share one cache
+/// entry and get the same result. An address with no cache entry gets a
+/// `NOT_CACHED` row.
 ///
 /// This does not depend on `_manifest.csv`, which concurrent writes can
-/// corrupt. It computes each dedup key and cache hash, then looks up
-/// `{cache_dir}/{hash}.json`. `params` must be the request parameters the
-/// addresses were geocoded with.
-pub fn extract_from_input(
-    input: &Path,
-    address_column: &str,
+/// corrupt. It computes each cache hash, then looks up `{cache_dir}/{hash}.json`.
+/// `params` must be the run-wide request parameters the addresses were
+/// geocoded with; each row adds its own bounds.
+pub fn extract_geocoded(
+    rows: Vec<Row>,
     cache_dir: &Path,
     output_path: &Path,
     params: &RequestParams,
 ) -> anyhow::Result<Vec<GeocodedAddress>> {
+    extract_rows(rows, "geocoding", output_path, |a| {
+        let hash = a.cache_hash(params);
+        let json_path = cache_dir.join(format!("{}.json", hash));
+        if !json_path.exists() {
+            return Ok(not_cached(a, hash));
+        }
+        let json = serde_json::from_str(&fs::read_to_string(&json_path)?)?;
+        Ok(parse_google_response(
+            &a.address_raw,
+            &a.address_clean,
+            &a.dedup_key,
+            &hash,
+            &geocoded_at(&json, &json_path),
+            &json,
+        ))
+    })
+}
+
+/// The row for an address with no cache entry: kept, so the caller can see the
+/// gap, with the result columns null.
+pub fn not_cached(a: &AddressInput, hash: String) -> GeocodedAddress {
+    GeocodedAddress {
+        address_raw: a.address_raw.clone(),
+        address_clean: a.address_clean.clone(),
+        dedup_key: a.dedup_key.clone(),
+        geocode_status: "NOT_CACHED".to_string(),
+        cache_hash: hash,
+        ..Default::default()
+    }
+}
+
+/// The loop both extracts share: one output row per distinct (raw address,
+/// bounds), found with `lookup` once per distinct (dedup key, bounds), then
+/// written to Parquet. `lookup` gets the first row seen of that pair and
+/// returns its result; this fills in each row's own raw and clean address, and
+/// the `bounds` and `source` columns.
+pub fn extract_rows(
+    rows: Vec<Row>,
+    source: &str,
+    output_path: &Path,
+    lookup: impl Fn(&AddressInput) -> anyhow::Result<GeocodedAddress>,
+) -> anyhow::Result<Vec<GeocodedAddress>> {
     let mut seen_raw = HashSet::new();
-    // One cache read per dedup key, however many raw spellings share it.
-    let mut by_key: HashMap<String, GeocodedAddress> = HashMap::new();
+    // One lookup per (dedup key, bounds), however many raw spellings share it.
+    let mut by_key: HashMap<(String, Option<String>), GeocodedAddress> = HashMap::new();
     let mut records = Vec::new();
 
-    for raw in read_addresses(input, address_column)? {
-        if !seen_raw.insert(raw.clone()) {
+    for Row { address_raw: raw, bounds } in rows {
+        let bounds_text = bounds.map(|b| b.to_string());
+        if !seen_raw.insert((raw.clone(), bounds_text.clone())) {
             continue;
         }
-        let clean = clean_address(&raw);
-        let key = dedup_key(&raw);
-        if !by_key.contains_key(&key) {
-            let hash = cache_hash(&key, params);
-            let json_path = cache_dir.join(format!("{}.json", hash));
-            let parsed = if json_path.exists() {
-                let json = serde_json::from_str(&fs::read_to_string(&json_path)?)?;
-                parse_google_response(&raw, &clean, &key, &hash, &geocoded_at(&json, &json_path), &json)
-            } else {
-                // Not geocoded: keep the row so the caller can see the gap.
-                GeocodedAddress {
-                    address_raw: raw.clone(),
-                    address_clean: clean.clone(),
-                    dedup_key: key.clone(),
-                    geocode_status: "NOT_CACHED".to_string(),
-                    cache_hash: hash,
-                    ..Default::default()
-                }
-            };
-            by_key.insert(key.clone(), parsed);
+        let address = AddressInput {
+            address_clean: clean_address(&raw),
+            dedup_key: dedup_key(&raw),
+            address_raw: raw,
+            bounds,
+        };
+        let memo = (address.dedup_key.clone(), bounds_text.clone());
+        if !by_key.contains_key(&memo) {
+            by_key.insert(memo.clone(), lookup(&address)?);
         }
         records.push(GeocodedAddress {
-            address_raw: raw,
-            address_clean: clean,
-            ..by_key[&key].clone()
+            address_raw: address.address_raw,
+            address_clean: address.address_clean,
+            bounds: bounds_text,
+            source: source.to_string(),
+            ..by_key[&memo].clone()
         });
     }
 
     info!("Extracted {} records from cache", records.len());
 
-    // Write to Parquet
     write_parquet(&records, output_path)?;
     info!("Wrote Parquet to {}", output_path.display());
 
@@ -183,6 +215,8 @@ fn parquet_schema() -> Schema {
         text("administrative_area_level_1", true),
         text("postal_code", true),
         text("country", true),
+        text("bounds", true),
+        text("source", false),
     ])
 }
 
@@ -215,6 +249,8 @@ fn write_parquet(records: &[GeocodedAddress], path: &Path) -> anyhow::Result<()>
         text(|r| r.administrative_area_level_1.as_deref()),
         text(|r| r.postal_code.as_deref()),
         text(|r| r.country.as_deref()),
+        text(|r| r.bounds.as_deref()),
+        text(|r| Some(&r.source)),
     ];
     let batch = RecordBatch::try_new(schema.clone(), columns)?;
 
@@ -248,6 +284,7 @@ fn read_parquet(path: &Path) -> anyhow::Result<Vec<GeocodedAddress>> {
         let (types, street_number, route) = (text("result_types"), text("street_number"), text("route"));
         let (sublocality, locality) = (text("sublocality"), text("locality"));
         let (admin, postal, country) = (text("administrative_area_level_1"), text("postal_code"), text("country"));
+        let (bounds, source) = (text("bounds"), text("source"));
         let lat = batch.column_by_name("latitude").unwrap().as_primitive::<Float64Type>().clone();
         let lng = batch.column_by_name("longitude").unwrap().as_primitive::<Float64Type>().clone();
         let partial = batch.column_by_name("partial_match").unwrap().as_boolean().clone();
@@ -276,6 +313,8 @@ fn read_parquet(path: &Path) -> anyhow::Result<Vec<GeocodedAddress>> {
                 administrative_area_level_1: opt(&admin, i),
                 postal_code: opt(&postal, i),
                 country: opt(&country, i),
+                bounds: opt(&bounds, i),
+                source: source.value(i).to_string(),
             });
         }
     }
@@ -290,9 +329,22 @@ fn read_parquet(path: &Path) -> anyhow::Result<Vec<GeocodedAddress>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::address::cache_hash;
     use crate::cache;
+    use crate::input::read_rows;
     use serde_json::json;
     use tempfile::TempDir;
+
+    /// Extract a file with no bounds flag and no bounds column.
+    fn extract_from_input(
+        input: &Path,
+        column: &str,
+        cache_dir: &Path,
+        output: &Path,
+        params: &RequestParams,
+    ) -> anyhow::Result<Vec<GeocodedAddress>> {
+        extract_geocoded(read_rows(input, column, None, None)?, cache_dir, output, params)
+    }
 
     /// Helper: create a realistic Google geocoding API response.
     fn fake_ok_response(formatted: &str, lat: f64, lng: f64) -> serde_json::Value {
@@ -427,6 +479,8 @@ mod tests {
                 administrative_area_level_1: Some("Sampleshire".to_string()),
                 postal_code: Some("8024".to_string()),
                 country: Some("New Zealand".to_string()),
+                bounds: Some("-41.4,174.6,-41.1,175.2".to_string()),
+                source: "geocoding".to_string(),
             },
             GeocodedAddress {
                 address_raw: "Nowhere St".to_string(),
@@ -435,6 +489,7 @@ mod tests {
                 geocode_status: "ZERO_RESULTS".to_string(),
                 geocoded_at: "2026-03-09T12:01:00Z".to_string(),
                 cache_hash: "def456".to_string(),
+                source: "geocoding".to_string(),
                 n_results: Some(0),
                 ..Default::default()
             },
@@ -479,6 +534,7 @@ mod tests {
             address_raw: "Test".to_string(),
             address_clean: "TEST".to_string(),
             geocode_status: "OK".to_string(),
+            source: "geocoding".to_string(),
             ..Default::default()
         }];
 
@@ -748,7 +804,66 @@ mod tests {
                 "partial_match:Boolean", "result_types:Utf8", "n_results:Int32",
                 "street_number:Utf8", "route:Utf8", "sublocality:Utf8", "locality:Utf8",
                 "administrative_area_level_1:Utf8", "postal_code:Utf8", "country:Utf8",
+                "bounds:Utf8", "source:Utf8",
             ]
         );
+    }
+
+    // ── bounds and source ─────────────────────────────────────────────
+
+    const WELLINGTON: &str = "-41.4,174.6,-41.1,175.2";
+    const AUCKLAND: &str = "-37.2,174.4,-36.6,175.1";
+
+    fn cache_with_bounds(cache_dir: &Path, raw: &str, bounds: &str, params: &RequestParams, formatted: &str) {
+        let key = dedup_key(raw);
+        let p = params.with_bounds(Some(bounds.parse().unwrap()));
+        let resp = fake_ok_response(formatted, -41.2, 174.9);
+        cache::save_response(cache_dir, &key, &cache_hash(&key, &p), raw, &resp, &p).unwrap();
+    }
+
+    #[test]
+    fn extract_writes_one_row_per_distinct_address_and_bounds() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let input = tmp.path().join("in.csv");
+        let (w, a) = (format!("\"{WELLINGTON}\""), format!("\"{AUCKLAND}\""));
+        fs::write(&input, format!("address_raw,bounds\nQueen St,{w}\nQueen St,{a}\nQueen St,{w}\nQueen St,\n")).unwrap();
+        let nz = RequestParams::new(Some("NZ"));
+        cache_with_bounds(&cache_dir, "Queen St", WELLINGTON, &nz, "Queen St, Wellington");
+        cache_with_bounds(&cache_dir, "Queen St", AUCKLAND, &nz, "Queen St, Auckland");
+
+        let out = tmp.path().join("out.parquet");
+        let rows = extract_geocoded(read_rows(&input, "address_raw", Some("bounds"), None).unwrap(), &cache_dir, &out, &nz)
+            .unwrap();
+
+        let got: Vec<_> = rows
+            .iter()
+            .map(|r| (r.bounds.as_deref(), r.google_formatted_address.as_deref(), r.geocode_status.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some(WELLINGTON), Some("Queen St, Wellington"), "OK"),
+                (Some(AUCKLAND), Some("Queen St, Auckland"), "OK"),
+                (None, None, "NOT_CACHED"),
+            ]
+        );
+        assert!(rows.iter().all(|r| r.source == "geocoding"));
+        assert_eq!(read_parquet(&out).unwrap(), rows, "what is written is what is returned");
+    }
+
+    #[test]
+    fn extract_applies_the_default_bounds_to_rows_without_their_own() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let input = write_input(tmp.path(), &["Queen St"]);
+        let nz = RequestParams::new(Some("NZ"));
+        cache_with_bounds(&cache_dir, "Queen St", WELLINGTON, &nz, "Queen St, Wellington");
+
+        let rows = read_rows(&input, "address_raw", None, Some(WELLINGTON.parse().unwrap())).unwrap();
+        let got = extract_geocoded(rows, &cache_dir, &tmp.path().join("o.parquet"), &nz).unwrap();
+
+        assert_eq!(got[0].bounds.as_deref(), Some(WELLINGTON));
+        assert_eq!(got[0].geocode_status, "OK");
     }
 }
