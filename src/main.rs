@@ -41,7 +41,7 @@ struct GeocodeArgs {
     cache_dir: PathBuf,
 
     /// Max concurrent API requests
-    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
     concurrency: u32,
 
     /// Max requests started per second. Google's default limit is 50.
@@ -346,6 +346,14 @@ mod tests {
             not_sent: 7,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn defaults_are_ten_in_flight_and_forty_per_second() {
+        let Commands::Geocode(args) = Cli::try_parse_from(["geocoder", "geocode"]).unwrap().command else {
+            panic!("expected geocode");
+        };
+        assert_eq!((args.concurrency, args.qps), (10, 40));
     }
 
     #[test]
