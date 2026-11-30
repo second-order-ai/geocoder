@@ -9,38 +9,29 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use tracing::info;
 
-use crate::address::{cache_hash, clean_address, dedup_key, RequestParams};
-use crate::types::GeocodedAddress;
+use crate::address::{cache_hash, RequestParams};
+use crate::input::{dedup_addresses, read_addresses};
+use crate::types::{AddressInput, GeocodedAddress};
 
-/// Extract structured fields from cached JSON responses, using the input CSV
-/// to reconstruct address → cache hash mappings.
+/// Extract structured fields from cached JSON responses, using the input file
+/// (CSV or Parquet) to reconstruct address → cache hash mappings.
 ///
-/// This is robust against corrupt `_manifest.csv` files (e.g. from concurrent
-/// writes during geocoding). It reads each address from the CSV, computes
-/// the dedup key and cache hash, then looks up `{cache_dir}/{hash}.json`.
-/// `params` must be the request parameters the addresses were geocoded with.
-pub fn extract_from_csv(
-    input_csv: &Path,
+/// This does not depend on `_manifest.csv`, which concurrent writes can
+/// corrupt. It reads each address from the input, computes the dedup key and
+/// cache hash, then looks up `{cache_dir}/{hash}.json`. `params` must be the
+/// request parameters the addresses were geocoded with.
+pub fn extract_from_input(
+    input: &Path,
+    address_column: &str,
     cache_dir: &Path,
     output_path: &Path,
     params: &RequestParams,
 ) -> anyhow::Result<Vec<GeocodedAddress>> {
-    // Read and dedup addresses from input CSV
-    let mut rdr = csv::Reader::from_path(input_csv)?;
-    let mut seen = std::collections::HashSet::new();
     let mut records = Vec::new();
 
-    for result in rdr.records() {
-        let record = result?;
-        let raw = record.get(0).unwrap_or("").to_string();
-        if raw.is_empty() {
-            continue;
-        }
-        let clean = clean_address(&raw);
-        let key = dedup_key(&raw);
-        if !seen.insert(key.clone()) {
-            continue; // skip duplicates
-        }
+    for AddressInput { address_raw: raw, address_clean: clean, dedup_key: key } in
+        dedup_addresses(read_addresses(input, address_column)?)
+    {
         let hash = cache_hash(&key, params);
         let json_path = cache_dir.join(format!("{}.json", hash));
 
@@ -66,7 +57,7 @@ pub fn extract_from_csv(
         }
     }
 
-    info!("Extracted {} records from cache (via input CSV)", records.len());
+    info!("Extracted {} records from cache", records.len());
 
     // Write to Parquet
     write_parquet(&records, output_path)?;
@@ -259,6 +250,7 @@ fn read_parquet(path: &Path) -> anyhow::Result<Vec<GeocodedAddress>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::address::dedup_key;
     use crate::cache;
     use serde_json::json;
     use tempfile::TempDir;
@@ -462,7 +454,7 @@ mod tests {
         assert!(loaded.is_empty());
     }
 
-    // ── extract_from_csv ──────────────────────────────────────────────
+    // ── extract_from_input ──────────────────────────────────────────────
 
     fn write_input(dir: &Path, rows: &[&str]) -> std::path::PathBuf {
         let path = dir.join("addresses.csv");
@@ -489,11 +481,29 @@ mod tests {
         cache_under(&cache_dir, "17 Example Drive", &nz);
 
         let out = tmp.path().join("nz.parquet");
-        let with_nz = extract_from_csv(&input, &cache_dir, &out, &nz).unwrap();
+        let with_nz = extract_from_input(&input, "address_raw", &cache_dir, &out, &nz).unwrap();
         assert_eq!(with_nz[0].geocode_status, "OK");
 
         let out = tmp.path().join("global.parquet");
-        let global = extract_from_csv(&input, &cache_dir, &out, &RequestParams::new(None)).unwrap();
+        let global = extract_from_input(&input, "address_raw", &cache_dir, &out, &RequestParams::new(None)).unwrap();
         assert_eq!(global[0].geocode_status, "NOT_CACHED");
+    }
+
+    #[test]
+    fn extract_finds_the_address_column_by_name() {
+        // extract used to read column 0 whatever the header said.
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let input = tmp.path().join("in.csv");
+        fs::write(&input, "id,site\n1,17 Example Drive\n").unwrap();
+        let none = RequestParams::new(None);
+        cache_under(&cache_dir, "17 Example Drive", &none);
+
+        let out = tmp.path().join("out.parquet");
+        let got = extract_from_input(&input, "site", &cache_dir, &out, &none).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].address_raw, "17 Example Drive");
+        assert_eq!(got[0].geocode_status, "OK");
+        assert!(extract_from_input(&input, "address_raw", &cache_dir, &out, &none).is_err());
     }
 }

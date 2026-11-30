@@ -2,16 +2,16 @@ mod address;
 mod cache;
 mod extract;
 mod geocode;
+mod input;
 mod types;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::address::{clean_address, dedup_key, RequestParams};
+use crate::address::RequestParams;
 use crate::types::AddressInput;
 
 /// How many failed addresses to list individually in the summary.
@@ -28,9 +28,13 @@ struct Cli {
 enum Commands {
     /// Geocode addresses: fetch from Google API, save full JSON to cache
     Geocode {
-        /// Input CSV of addresses (must have 'address_raw' column)
+        /// Input addresses: a .csv or .parquet file, chosen by extension
         #[arg(short, long, default_value = "data/04_feature/addresses_to_geocode.csv")]
         input: PathBuf,
+
+        /// Name of the column holding the address
+        #[arg(long, default_value = "address_raw")]
+        address_column: String,
 
         /// Cache directory for JSON responses
         #[arg(short, long, default_value = "data/04_feature/geocode_cache")]
@@ -60,9 +64,13 @@ enum Commands {
 
     /// Extract fields from cached JSON responses into a Parquet file
     Extract {
-        /// Input CSV of addresses (used to reconstruct cache mappings)
+        /// Input addresses: a .csv or .parquet file, as given to `geocode`
         #[arg(short, long, default_value = "data/04_feature/addresses_to_geocode.csv")]
         input: PathBuf,
+
+        /// Name of the column holding the address
+        #[arg(long, default_value = "address_raw")]
+        address_column: String,
 
         /// Cache directory containing JSON responses
         #[arg(short, long, default_value = "data/04_feature/geocode_cache")]
@@ -101,6 +109,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Geocode {
             input,
+            address_column,
             cache_dir,
             concurrency,
             qps,
@@ -108,10 +117,10 @@ async fn main() -> anyhow::Result<()> {
             country,
             dry_run,
         } => {
-            cmd_geocode(input, cache_dir, concurrency, qps, max_requests, country, dry_run).await?;
+            cmd_geocode(input, address_column, cache_dir, concurrency, qps, max_requests, country, dry_run).await?;
         }
-        Commands::Extract { input, cache_dir, output, country } => {
-            cmd_extract(input, cache_dir, output, country)?;
+        Commands::Extract { input, address_column, cache_dir, output, country } => {
+            cmd_extract(input, address_column, cache_dir, output, country)?;
         }
         Commands::ClearCache { cache_dir } => {
             cache::clear_cache(&cache_dir)?;
@@ -122,59 +131,9 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Read the input CSV and produce cleaned/deduped AddressInput records.
-/// Locate the `address_raw` column by NAME.
-///
-/// This used to be `record.get(0)` while the CLI help and README both promised
-/// an `address_raw` column. Any input with that column somewhere other than
-/// first was silently geocoded on the wrong field — wrong answers, and billed
-/// for them. Failing loudly with the headers listed is the only honest option:
-/// there is no way to detect "these strings are not addresses" downstream.
-fn address_column_index(headers: &csv::StringRecord) -> anyhow::Result<usize> {
-    headers
-        .iter()
-        .position(|h| h.trim().eq_ignore_ascii_case("address_raw"))
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "input CSV has no 'address_raw' column. Found: [{}]",
-                headers.iter().collect::<Vec<_>>().join(", ")
-            )
-        })
-}
-
-fn read_and_dedup_addresses(input: &PathBuf) -> anyhow::Result<Vec<AddressInput>> {
-    let mut rdr = csv::Reader::from_path(input).map_err(|e| {
-        anyhow::anyhow!("could not read input CSV {}: {}", input.display(), e)
-    })?;
-    let col = address_column_index(rdr.headers()?)?;
-    let mut seen: HashMap<String, AddressInput> = HashMap::new();
-
-    for result in rdr.records() {
-        let record = result?;
-        let raw = record.get(col).unwrap_or("").to_string();
-        if raw.is_empty() {
-            continue;
-        }
-        let clean = clean_address(&raw);
-        let key = dedup_key(&raw);
-        if !seen.contains_key(&key) {
-            seen.insert(
-                key.clone(),
-                AddressInput {
-                    address_raw: raw,
-                    address_clean: clean,
-                    dedup_key: key,
-                },
-            );
-        }
-    }
-
-    let addresses: Vec<AddressInput> = seen.into_values().collect();
-    Ok(addresses)
-}
-
 async fn cmd_geocode(
     input: PathBuf,
+    address_column: String,
     cache_dir: PathBuf,
     concurrency: u32,
     qps: u32,
@@ -188,7 +147,7 @@ async fn cmd_geocode(
         .map_err(|_| anyhow::anyhow!("GOOGLE_MAPS_API_KEY not set. Check .env file."))?;
 
     // Read and dedup addresses
-    let addresses = read_and_dedup_addresses(&input)?;
+    let addresses = input::dedup_addresses(input::read_addresses(&input, &address_column)?);
     info!("Read {} unique addresses from {}", addresses.len(), input.display());
 
     // Load cache — use address-based lookup (robust against corrupt manifests)
@@ -277,12 +236,13 @@ async fn cmd_geocode(
 
 fn cmd_extract(
     input: PathBuf,
+    address_column: String,
     cache_dir: PathBuf,
     output: PathBuf,
     country: Option<String>,
 ) -> anyhow::Result<()> {
     let params = RequestParams::new(country.as_deref());
-    let records = extract::extract_from_csv(&input, &cache_dir, &output, &params)?;
+    let records = extract::extract_from_input(&input, &address_column, &cache_dir, &output, &params)?;
 
     let ok = records.iter().filter(|r| r.geocode_status == "OK").count();
     let zero = records
@@ -300,38 +260,4 @@ fn cmd_extract(
     );
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rec(cols: &[&str]) -> csv::StringRecord {
-        csv::StringRecord::from(cols.to_vec())
-    }
-
-    #[test]
-    fn finds_address_column_first() {
-        assert_eq!(address_column_index(&rec(&["address_raw", "id"])).unwrap(), 0);
-    }
-
-    #[test]
-    fn finds_address_column_anywhere() {
-        // The regression that motivated this: the column exists but is not
-        // first, and the old code geocoded column 0 regardless.
-        assert_eq!(address_column_index(&rec(&["id", "site", "address_raw"])).unwrap(), 2);
-    }
-
-    #[test]
-    fn header_match_ignores_case_and_padding() {
-        assert_eq!(address_column_index(&rec(&["id", " Address_Raw "])).unwrap(), 1);
-    }
-
-    #[test]
-    fn missing_address_column_errors_and_lists_headers() {
-        let err = address_column_index(&rec(&["id", "street"])).unwrap_err().to_string();
-        assert!(err.contains("no 'address_raw' column"), "{err}");
-        assert!(err.contains("id"), "must name what it did find: {err}");
-        assert!(err.contains("street"), "{err}");
-    }
 }
