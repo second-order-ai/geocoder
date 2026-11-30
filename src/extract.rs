@@ -9,7 +9,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use tracing::info;
 
-use crate::address::{cache_hash, clean_address, dedup_key};
+use crate::address::{cache_hash, clean_address, dedup_key, RequestParams};
 use crate::types::GeocodedAddress;
 
 /// Extract structured fields from cached JSON responses, using the input CSV
@@ -18,10 +18,12 @@ use crate::types::GeocodedAddress;
 /// This is robust against corrupt `_manifest.csv` files (e.g. from concurrent
 /// writes during geocoding). It reads each address from the CSV, computes
 /// the dedup key and cache hash, then looks up `{cache_dir}/{hash}.json`.
+/// `params` must be the request parameters the addresses were geocoded with.
 pub fn extract_from_csv(
     input_csv: &Path,
     cache_dir: &Path,
     output_path: &Path,
+    params: &RequestParams,
 ) -> anyhow::Result<Vec<GeocodedAddress>> {
     // Read and dedup addresses from input CSV
     let mut rdr = csv::Reader::from_path(input_csv)?;
@@ -39,7 +41,7 @@ pub fn extract_from_csv(
         if !seen.insert(key.clone()) {
             continue; // skip duplicates
         }
-        let hash = cache_hash(&key);
+        let hash = cache_hash(&key, params);
         let json_path = cache_dir.join(format!("{}.json", hash));
 
         if json_path.exists() {
@@ -257,6 +259,7 @@ fn read_parquet(path: &Path) -> anyhow::Result<Vec<GeocodedAddress>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -457,5 +460,40 @@ mod tests {
 
         let loaded = read_parquet(&output).unwrap();
         assert!(loaded.is_empty());
+    }
+
+    // ── extract_from_csv ──────────────────────────────────────────────
+
+    fn write_input(dir: &Path, rows: &[&str]) -> std::path::PathBuf {
+        let path = dir.join("addresses.csv");
+        let mut text = String::from("address_raw\n");
+        for r in rows {
+            text.push_str(&format!("{r}\n"));
+        }
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn cache_under(cache_dir: &Path, raw: &str, params: &RequestParams) {
+        let key = dedup_key(raw);
+        let resp = fake_ok_response("12 Example Drive, Sampleton", -43.55, 172.60);
+        cache::save_response(cache_dir, &key, &cache_hash(&key, params), raw, &resp, params).unwrap();
+    }
+
+    #[test]
+    fn extract_reads_the_cache_with_the_same_request_params() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let input = write_input(tmp.path(), &["17 Example Drive"]);
+        let nz = RequestParams::new(Some("NZ"));
+        cache_under(&cache_dir, "17 Example Drive", &nz);
+
+        let out = tmp.path().join("nz.parquet");
+        let with_nz = extract_from_csv(&input, &cache_dir, &out, &nz).unwrap();
+        assert_eq!(with_nz[0].geocode_status, "OK");
+
+        let out = tmp.path().join("global.parquet");
+        let global = extract_from_csv(&input, &cache_dir, &out, &RequestParams::new(None)).unwrap();
+        assert_eq!(global[0].geocode_status, "NOT_CACHED");
     }
 }

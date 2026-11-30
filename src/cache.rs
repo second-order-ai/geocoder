@@ -5,17 +5,19 @@ use std::path::{Path, PathBuf};
 
 use tracing::{debug, info};
 
-use crate::address::cache_hash;
+use crate::address::{cache_hash, RequestParams};
 use crate::types::AddressInput;
 
 /// Load the cache by checking for `{hash}.json` files matching the given addresses.
 ///
 /// This bypasses the `_manifest.csv` file entirely, making it robust against
 /// corruption from concurrent writes. For each address, we compute the
-/// `cache_hash` of the dedup key and check if the corresponding JSON file exists.
+/// `cache_hash` of the dedup key and the request parameters, and check if the
+/// corresponding JSON file exists.
 pub fn load_cache_from_addresses(
     addresses: &[AddressInput],
     cache_dir: &Path,
+    params: &RequestParams,
 ) -> HashMap<String, PathBuf> {
     let mut map = HashMap::new();
 
@@ -24,7 +26,7 @@ pub fn load_cache_from_addresses(
     }
 
     for addr in addresses {
-        let hash = cache_hash(&addr.dedup_key);
+        let hash = cache_hash(&addr.dedup_key, params);
         let json_path = cache_dir.join(format!("{}.json", hash));
         if json_path.exists() {
             map.insert(addr.dedup_key.clone(), json_path);
@@ -42,18 +44,25 @@ pub fn load_cache_from_addresses(
 /// Save a single geocoding response to the cache.
 ///
 /// Writes the full JSON to `{cache_dir}/{hash}.json` and appends to `_manifest.csv`.
+/// The request parameters are recorded in the JSON under `_request`, so a cache
+/// file says how it was produced.
 pub fn save_response(
     cache_dir: &Path,
     dedup_key: &str,
     hash: &str,
     address_raw: &str,
     response_json: &serde_json::Value,
+    params: &RequestParams,
 ) -> anyhow::Result<()> {
     fs::create_dir_all(cache_dir)?;
 
     // Write JSON file
     let json_path = cache_dir.join(format!("{}.json", hash));
-    let json_str = serde_json::to_string_pretty(response_json)?;
+    let mut response_json = response_json.clone();
+    if let Some(obj) = response_json.as_object_mut() {
+        obj.insert("_request".to_string(), serde_json::to_value(params)?);
+    }
+    let json_str = serde_json::to_string_pretty(&response_json)?;
     fs::write(&json_path, json_str)?;
 
     // Append to manifest
@@ -145,7 +154,7 @@ mod tests {
         let cache_dir = tmp.path().join("cache");
         let resp = fake_google_response("OK", "12 Example Drive", -43.55, 172.60);
 
-        save_response(&cache_dir, "12 EXAMPLE DRIVE", "abc123", "12 Example Drive", &resp).unwrap();
+        save_response(&cache_dir, "12 EXAMPLE DRIVE", "abc123", "12 Example Drive", &resp, &RequestParams::default()).unwrap();
 
         let json = read_json(&cache_dir.join("abc123.json"));
         assert_eq!(json["status"], "OK");
@@ -163,7 +172,7 @@ mod tests {
 
         for (key, hash) in [("KEY_A", "hash_a"), ("KEY_B", "hash_b"), ("KEY_C", "hash_c")] {
             let resp = fake_google_response("OK", key, -43.5, 172.6);
-            save_response(&cache_dir, key, hash, key, &resp).unwrap();
+            save_response(&cache_dir, key, hash, key, &resp, &RequestParams::default()).unwrap();
         }
 
         assert_eq!(manifest_rows(&cache_dir).len(), 3);
@@ -180,7 +189,7 @@ mod tests {
         let key = "UNIT 3, 4 SAMPLE WAY, KINGSFORD";
         let resp = fake_google_response("OK", raw, -43.55, 172.55);
 
-        save_response(&cache_dir, key, "comma_hash", raw, &resp).unwrap();
+        save_response(&cache_dir, key, "comma_hash", raw, &resp, &RequestParams::default()).unwrap();
 
         assert_eq!(manifest_rows(&cache_dir), vec![vec![key, "comma_hash", raw]]);
     }
@@ -193,7 +202,7 @@ mod tests {
         let key = r#"THE "WAREHOUSE" STORE"#;
         let resp = fake_google_response("OK", raw, -43.5, 172.6);
 
-        save_response(&cache_dir, key, "quote_hash", raw, &resp).unwrap();
+        save_response(&cache_dir, key, "quote_hash", raw, &resp, &RequestParams::default()).unwrap();
 
         assert_eq!(manifest_rows(&cache_dir), vec![vec![key, "quote_hash", raw]]);
     }
@@ -205,11 +214,26 @@ mod tests {
         let resp1 = fake_google_response("ZERO_RESULTS", "", 0.0, 0.0);
         let resp2 = fake_google_response("OK", "Updated", -43.5, 172.6);
 
-        save_response(&cache_dir, "KEY", "same_hash", "raw", &resp1).unwrap();
-        save_response(&cache_dir, "KEY", "same_hash", "raw", &resp2).unwrap();
+        save_response(&cache_dir, "KEY", "same_hash", "raw", &resp1, &RequestParams::default()).unwrap();
+        save_response(&cache_dir, "KEY", "same_hash", "raw", &resp2, &RequestParams::default()).unwrap();
 
         assert_eq!(read_json(&cache_dir.join("same_hash.json"))["status"], "OK");
         assert_eq!(manifest_rows(&cache_dir).len(), 2, "manifest is append-only");
+    }
+
+    #[test]
+    fn save_records_request_params_in_the_json() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let resp = fake_google_response("OK", "x", -43.5, 172.6);
+
+        save_response(&cache_dir, "K1", "h1", "k1", &resp, &RequestParams::new(Some("nz"))).unwrap();
+        save_response(&cache_dir, "K2", "h2", "k2", &resp, &RequestParams::new(None)).unwrap();
+
+        assert_eq!(read_json(&cache_dir.join("h1.json"))["_request"], json!({"country": "NZ"}));
+        assert_eq!(read_json(&cache_dir.join("h2.json"))["_request"], json!({}));
+        // The rest of Google's response is untouched.
+        assert_eq!(read_json(&cache_dir.join("h1.json"))["results"], resp["results"]);
     }
 
     // ── load_cache_from_addresses ─────────────────────────────────────
@@ -222,7 +246,46 @@ mod tests {
             address_clean: "x".into(),
             dedup_key: "X".into(),
         }];
-        assert!(load_cache_from_addresses(&addrs, &tmp.path().join("nope")).is_empty());
+        assert!(load_cache_from_addresses(&addrs, &tmp.path().join("nope"), &RequestParams::default()).is_empty());
+    }
+
+    fn addr(raw: &str) -> AddressInput {
+        AddressInput {
+            address_raw: raw.into(),
+            address_clean: raw.into(),
+            dedup_key: crate::address::dedup_key(raw),
+        }
+    }
+
+    #[test]
+    fn load_finds_entries_only_under_the_same_request_params() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let a = addr("17 Example Drive");
+        let nz = RequestParams::new(Some("NZ"));
+        let resp = fake_google_response("OK", "x", -43.5, 172.6);
+        save_response(&cache_dir, &a.dedup_key, &cache_hash(&a.dedup_key, &nz), &a.address_raw, &resp, &nz)
+            .unwrap();
+
+        let found = |p: &RequestParams| load_cache_from_addresses(&[a.clone()], &cache_dir, p).len();
+        assert_eq!(found(&nz), 1);
+        assert_eq!(found(&RequestParams::new(None)), 0, "NZ entry must not answer a global run");
+        assert_eq!(found(&RequestParams::new(Some("SG"))), 0);
+    }
+
+    #[test]
+    fn load_finds_a_legacy_global_entry_with_no_request_field() {
+        use sha2::{Digest, Sha256};
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let a = addr("17 Example Drive");
+        let legacy = hex::encode(Sha256::digest(a.dedup_key.as_bytes()));
+        let resp = fake_google_response("OK", "x", -43.5, 172.6);
+        fs::write(cache_dir.join(format!("{legacy}.json")), resp.to_string()).unwrap();
+
+        let found = load_cache_from_addresses(&[a], &cache_dir, &RequestParams::new(None));
+        assert_eq!(found.len(), 1);
     }
 
     // ── clear_cache ───────────────────────────────────────────────────
@@ -232,7 +295,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let cache_dir = tmp.path().join("cache");
         let resp = fake_google_response("OK", "Test", -43.5, 172.6);
-        save_response(&cache_dir, "KEY", "hash", "raw", &resp).unwrap();
+        save_response(&cache_dir, "KEY", "hash", "raw", &resp, &RequestParams::default()).unwrap();
         assert!(cache_dir.join("hash.json").exists());
         assert!(cache_dir.join("_manifest.csv").exists());
 

@@ -1,3 +1,4 @@
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 /// Clean a raw address string for display and geocoding.
@@ -33,11 +34,45 @@ pub fn dedup_key(raw: &str) -> String {
     clean_address(raw).to_uppercase()
 }
 
-/// Compute a SHA256 hash of the dedup key, returned as a hex string.
-/// Used as the cache filename.
-pub fn cache_hash(dedup_key: &str) -> String {
+/// The request parameters that change Google's answer, and so must be part of
+/// the cache key. This struct is the one place to add a parameter: a field
+/// here flows into [`cache_hash`] and into the `_request` record in every
+/// cached response. Leave `None` fields out of the serialised form
+/// (`skip_serializing_if`) so that a request with no parameters hashes exactly
+/// as it did before parameters existed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct RequestParams {
+    /// ISO 3166-1 alpha-2 country code, upper-cased. Sets both the `region`
+    /// bias and the `components=country:` filter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+}
+
+impl RequestParams {
+    /// Normalise as the request does: a blank country is no country.
+    pub fn new(country: Option<&str>) -> Self {
+        let country = country
+            .map(|c| c.trim().to_uppercase())
+            .filter(|c| !c.is_empty());
+        Self { country }
+    }
+}
+
+/// Compute the SHA256 cache key, as a hex string, for a dedup key asked with
+/// the given request parameters. Used as the cache filename.
+///
+/// With no parameters set this is `sha256(dedup_key)`, the key used before
+/// parameters existed, so earlier global caches still hit. Otherwise the
+/// parameters (as JSON) are appended after a newline, which a dedup key cannot
+/// contain.
+pub fn cache_hash(dedup_key: &str, params: &RequestParams) -> String {
+    let params = serde_json::to_string(params).expect("request params serialise");
     let mut hasher = Sha256::new();
     hasher.update(dedup_key.as_bytes());
+    if params != "{}" {
+        hasher.update(b"\n");
+        hasher.update(params.as_bytes());
+    }
     hex::encode(hasher.finalize())
 }
 
@@ -248,26 +283,73 @@ mod tests {
         assert_eq!(dedup_key(""), "");
     }
 
-    // ── cache_hash ─────────────────────────────────────────────────────
+    // ── RequestParams + cache_hash ─────────────────────────────────────
+
+    /// sha256("17 EXAMPLE DRIVE"), as produced before request parameters existed.
+    const LEGACY_HASH: &str = "6c5bbef8b7fd9024c5d0c841ed0e50d427f5f04fec27b53fd971327153566406";
+
+    #[test]
+    fn cache_hash_without_params_matches_legacy_hash() {
+        // Existing global caches must keep hitting.
+        let legacy = hex::encode(Sha256::digest("17 EXAMPLE DRIVE".as_bytes()));
+        assert_eq!(cache_hash("17 EXAMPLE DRIVE", &RequestParams::new(None)), legacy);
+        assert_eq!(cache_hash("17 EXAMPLE DRIVE", &RequestParams::default()), legacy);
+        assert_eq!(legacy, LEGACY_HASH, "the legacy value is pinned, not recomputed");
+    }
+
+    #[test]
+    fn cache_hash_differs_between_nz_and_no_country() {
+        let nz = cache_hash("17 EXAMPLE DRIVE", &RequestParams::new(Some("NZ")));
+        let global = cache_hash("17 EXAMPLE DRIVE", &RequestParams::new(None));
+        assert_ne!(nz, global);
+        assert_eq!(nz.len(), 64);
+    }
+
+    #[test]
+    fn cache_hash_differs_between_countries() {
+        let nz = cache_hash("17 EXAMPLE DRIVE", &RequestParams::new(Some("NZ")));
+        let sg = cache_hash("17 EXAMPLE DRIVE", &RequestParams::new(Some("SG")));
+        assert_ne!(nz, sg);
+    }
+
+    #[test]
+    fn country_is_normalised_before_hashing() {
+        let upper = RequestParams::new(Some("NZ"));
+        assert_eq!(RequestParams::new(Some(" nz ")), upper);
+        assert_eq!(
+            cache_hash("17 EXAMPLE DRIVE", &RequestParams::new(Some("nz"))),
+            cache_hash("17 EXAMPLE DRIVE", &upper)
+        );
+    }
+
+    #[test]
+    fn blank_country_is_the_same_as_none() {
+        // build_url sends nothing for a blank country, so the answer is the
+        // global one and must share the global cache entry.
+        assert_eq!(RequestParams::new(Some("  ")), RequestParams::new(None));
+    }
 
     #[test]
     fn cache_hash_deterministic() {
-        let h1 = cache_hash("17 EXAMPLE DRIVE");
-        let h2 = cache_hash("17 EXAMPLE DRIVE");
-        assert_eq!(h1, h2);
-        assert_eq!(h1.len(), 64); // SHA256 hex = 64 chars
+        let p = RequestParams::new(Some("NZ"));
+        assert_eq!(cache_hash("17 EXAMPLE DRIVE", &p), cache_hash("17 EXAMPLE DRIVE", &p));
     }
 
     #[test]
     fn cache_hash_differs_for_different_inputs() {
-        let h1 = cache_hash("17 EXAMPLE DRIVE");
-        let h2 = cache_hash("18 EXAMPLE DRIVE");
-        assert_ne!(h1, h2);
+        let p = RequestParams::default();
+        assert_ne!(cache_hash("17 EXAMPLE DRIVE", &p), cache_hash("18 EXAMPLE DRIVE", &p));
     }
 
     #[test]
     fn cache_hash_empty_string() {
-        let h = cache_hash("");
-        assert_eq!(h.len(), 64); // Still produces a valid hash
+        assert_eq!(cache_hash("", &RequestParams::default()).len(), 64);
+    }
+
+    #[test]
+    fn request_params_serialise_as_recorded_in_the_cache() {
+        let json = |p: &RequestParams| serde_json::to_value(p).unwrap();
+        assert_eq!(json(&RequestParams::new(Some("nz"))), serde_json::json!({"country": "NZ"}));
+        assert_eq!(json(&RequestParams::new(None)), serde_json::json!({}));
     }
 }

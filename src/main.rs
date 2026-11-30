@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::address::{clean_address, dedup_key};
+use crate::address::{clean_address, dedup_key, RequestParams};
 use crate::types::AddressInput;
 
 #[derive(Parser)]
@@ -65,6 +65,12 @@ enum Commands {
         /// Output Parquet file
         #[arg(short, long, default_value = "data/04_feature/geocoded_addresses.parquet")]
         output: PathBuf,
+
+        /// Country the addresses were geocoded with (`geocode --country`).
+        /// It is part of the cache key, so it must match. Also settable as
+        /// GEOCODER_COUNTRY.
+        #[arg(long, env = "GEOCODER_COUNTRY")]
+        country: Option<String>,
     },
 
     /// Delete all cached responses (for testing)
@@ -97,8 +103,8 @@ async fn main() -> anyhow::Result<()> {
         } => {
             cmd_geocode(input, cache_dir, concurrency, max_requests, country, dry_run).await?;
         }
-        Commands::Extract { input, cache_dir, output } => {
-            cmd_extract(input, cache_dir, output)?;
+        Commands::Extract { input, cache_dir, output, country } => {
+            cmd_extract(input, cache_dir, output, country)?;
         }
         Commands::ClearCache { cache_dir } => {
             cache::clear_cache(&cache_dir)?;
@@ -178,7 +184,8 @@ async fn cmd_geocode(
     info!("Read {} unique addresses from {}", addresses.len(), input.display());
 
     // Load cache — use address-based lookup (robust against corrupt manifests)
-    let cached = cache::load_cache_from_addresses(&addresses, &cache_dir);
+    let params = RequestParams::new(country.as_deref());
+    let cached = cache::load_cache_from_addresses(&addresses, &cache_dir, &params);
 
     // Filter to uncached
     let to_geocode: Vec<&AddressInput> = addresses
@@ -256,8 +263,14 @@ async fn cmd_geocode(
     Ok(())
 }
 
-fn cmd_extract(input: PathBuf, cache_dir: PathBuf, output: PathBuf) -> anyhow::Result<()> {
-    let records = extract::extract_from_csv(&input, &cache_dir, &output)?;
+fn cmd_extract(
+    input: PathBuf,
+    cache_dir: PathBuf,
+    output: PathBuf,
+    country: Option<String>,
+) -> anyhow::Result<()> {
+    let params = RequestParams::new(country.as_deref());
+    let records = extract::extract_from_csv(&input, &cache_dir, &output, &params)?;
 
     let ok = records.iter().filter(|r| r.geocode_status == "OK").count();
     let zero = records

@@ -8,7 +8,7 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
-use crate::address::cache_hash;
+use crate::address::{cache_hash, RequestParams};
 use crate::cache;
 
 /// Result of geocoding a single address.
@@ -32,7 +32,10 @@ pub struct GeocoderClient {
     /// broken anywhere else: `components=country:NZ` filters results out, so a
     /// Singapore address returns ZERO_RESULTS and reads as "not found" instead
     /// of "you asked the wrong country".
-    country: Option<String>,
+    ///
+    /// Kept as [`RequestParams`] because the same normalised value goes into
+    /// the request, the cache key and the `_request` record.
+    params: RequestParams,
     client: Client,
     semaphore: Arc<Semaphore>,
 }
@@ -68,7 +71,7 @@ impl GeocoderClient {
     pub fn new(api_key: String, concurrency: usize, country: Option<String>) -> Self {
         Self {
             api_key,
-            country,
+            params: RequestParams::new(country.as_deref()),
             client: Client::builder()
                 .timeout(Duration::from_secs(30))
                 .build()
@@ -84,7 +87,7 @@ impl GeocoderClient {
     pub async fn geocode_address(&self, address: &str) -> anyhow::Result<Value> {
         let _permit = self.semaphore.acquire().await?;
 
-        let url = build_url(address, self.country.as_deref(), &self.api_key);
+        let url = build_url(address, self.params.country.as_deref(), &self.api_key);
 
         let mut retries = 0u32;
         let max_retries = 3u32;
@@ -181,7 +184,7 @@ impl GeocoderClient {
             let total_count = total;
 
             handles.push(tokio::spawn(async move {
-                let hash = cache_hash(&key);
+                let hash = cache_hash(&key, &client.params);
                 match client.geocode_address(&clean).await {
                     Ok(json) => {
                         let status = json["status"].as_str().unwrap_or("UNKNOWN");
@@ -198,6 +201,7 @@ impl GeocoderClient {
                             &hash,
                             &raw,
                             &json,
+                            &client.params,
                         ) {
                             error!("Failed to cache response for '{}': {}", clean, e);
                         }
