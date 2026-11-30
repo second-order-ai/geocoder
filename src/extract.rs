@@ -54,7 +54,7 @@ pub fn extract_from_input(
             let json_path = cache_dir.join(format!("{}.json", hash));
             let parsed = if json_path.exists() {
                 let json = serde_json::from_str(&fs::read_to_string(&json_path)?)?;
-                parse_google_response(&raw, &clean, &key, &hash, &json)
+                parse_google_response(&raw, &clean, &key, &hash, &geocoded_at(&json, &json_path), &json)
             } else {
                 // Not geocoded: keep the row so the caller can see the gap.
                 GeocodedAddress {
@@ -84,6 +84,18 @@ pub fn extract_from_input(
     Ok(records)
 }
 
+/// When a cached response was fetched: `_request.requested_at`, or for entries
+/// written before that was recorded, the modified time of the file.
+fn geocoded_at(json: &serde_json::Value, path: &Path) -> String {
+    if let Some(at) = json["_request"]["requested_at"].as_str() {
+        return at.to_string();
+    }
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default()
+}
+
 /// The long name of the first address component with the given type.
 fn component(result: &serde_json::Value, type_: &str) -> Option<String> {
     result["address_components"]
@@ -105,6 +117,7 @@ fn parse_google_response(
     address_clean: &str,
     dedup_key: &str,
     cache_hash: &str,
+    geocoded_at: &str,
     json: &serde_json::Value,
 ) -> GeocodedAddress {
     let status = json["status"].as_str().unwrap_or("UNKNOWN").to_string();
@@ -115,7 +128,7 @@ fn parse_google_response(
         address_clean: address_clean.to_string(),
         dedup_key: dedup_key.to_string(),
         geocode_status: status,
-        geocoded_at: chrono::Utc::now().to_rfc3339(),
+        geocoded_at: geocoded_at.to_string(),
         cache_hash: cache_hash.to_string(),
         n_results: results.map(|r| r.len() as i32),
         ..Default::default()
@@ -319,7 +332,7 @@ mod tests {
     #[test]
     fn parse_ok_response_extracts_all_fields() {
         let json = fake_ok_response("12 Example Drive, Northfield, Sampleton 8024", -43.55, 172.60);
-        let result = parse_google_response("17 Example Drive", "17 EXAMPLE DRIVE", "17 EXAMPLE DRIVE", "abc123", &json);
+        let result = parse_google_response("17 Example Drive", "17 EXAMPLE DRIVE", "17 EXAMPLE DRIVE", "abc123", "2026-01-01T00:00:00Z", &json);
 
         assert_eq!(result.address_raw, "17 Example Drive");
         assert_eq!(result.address_clean, "17 EXAMPLE DRIVE");
@@ -339,7 +352,7 @@ mod tests {
     #[test]
     fn parse_zero_results_has_nulls_for_location() {
         let json = fake_zero_results_response();
-        let result = parse_google_response("Nowhere St", "NOWHERE ST", "NOWHERE ST", "hash1", &json);
+        let result = parse_google_response("Nowhere St", "NOWHERE ST", "NOWHERE ST", "hash1", "2026-01-01T00:00:00Z", &json);
 
         assert_eq!(result.geocode_status, "ZERO_RESULTS");
         assert!(result.latitude.is_none());
@@ -352,7 +365,7 @@ mod tests {
     #[test]
     fn parse_error_response_captures_status() {
         let json = fake_error_response();
-        let result = parse_google_response("Test", "TEST", "TEST", "hash2", &json);
+        let result = parse_google_response("Test", "TEST", "TEST", "hash2", "2026-01-01T00:00:00Z", &json);
 
         assert_eq!(result.geocode_status, "REQUEST_DENIED");
         assert!(result.latitude.is_none());
@@ -361,7 +374,7 @@ mod tests {
     #[test]
     fn parse_response_without_status_defaults_to_unknown() {
         let json = json!({"results": []});
-        let result = parse_google_response("Test", "TEST", "TEST", "hash3", &json);
+        let result = parse_google_response("Test", "TEST", "TEST", "hash3", "2026-01-01T00:00:00Z", &json);
 
         assert_eq!(result.geocode_status, "UNKNOWN");
     }
@@ -379,7 +392,7 @@ mod tests {
             }],
             "status": "OK"
         });
-        let result = parse_google_response("raw", "CLEAN", "CLEAN", "hash4", &json);
+        let result = parse_google_response("raw", "CLEAN", "CLEAN", "hash4", "2026-01-01T00:00:00Z", &json);
 
         assert_eq!(result.location_type.as_deref(), Some("RANGE_INTERPOLATED"));
     }
@@ -521,6 +534,44 @@ mod tests {
     }
 
     #[test]
+    fn geocoded_at_comes_from_the_request_time_in_the_cache() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let input = write_input(tmp.path(), &["17 Example Drive"]);
+        let none = RequestParams::new(None);
+        cache_under(&cache_dir, "17 Example Drive", &none);
+        // Rewrite the entry with a known, old request time.
+        let path = cache_dir.join(format!("{}.json", cache_hash(&dedup_key("17 Example Drive"), &none)));
+        let mut json: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        json["_request"]["requested_at"] = "2025-06-07T08:09:10Z".into();
+        fs::write(&path, json.to_string()).unwrap();
+
+        let out = tmp.path().join("out.parquet");
+        let got = extract_from_input(&input, "address_raw", &cache_dir, &out, &none).unwrap();
+        assert_eq!(got[0].geocoded_at, "2025-06-07T08:09:10Z");
+        assert_eq!(read_parquet(&out).unwrap()[0].geocoded_at, "2025-06-07T08:09:10Z");
+    }
+
+    #[test]
+    fn geocoded_at_falls_back_to_file_mtime_for_legacy_entries() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let input = write_input(tmp.path(), &["17 Example Drive"]);
+        let none = RequestParams::new(None);
+        // A legacy file: no `_request` at all, at the old global key.
+        fs::create_dir_all(&cache_dir).unwrap();
+        let path = cache_dir.join(format!("{}.json", cache_hash(&dedup_key("17 Example Drive"), &none)));
+        fs::write(&path, fake_ok_response("x", -43.5, 172.6).to_string()).unwrap();
+        // 2020-01-02T03:04:05Z
+        let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_577_934_245);
+        fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
+
+        let out = tmp.path().join("out.parquet");
+        let got = extract_from_input(&input, "address_raw", &cache_dir, &out, &none).unwrap();
+        assert_eq!(got[0].geocoded_at, "2020-01-02T03:04:05Z");
+    }
+
+    #[test]
     fn extract_finds_the_address_column_by_name() {
         // extract used to read column 0 whatever the header said.
         let tmp = TempDir::new().unwrap();
@@ -573,7 +624,7 @@ mod tests {
 
     #[test]
     fn parse_takes_components_and_flags_from_the_first_result() {
-        let r = parse_google_response("raw", "RAW", "KEY", "h", &full_response());
+        let r = parse_google_response("raw", "RAW", "KEY", "h", "2026-01-01T00:00:00Z", &full_response());
 
         assert_eq!(r.dedup_key, "KEY");
         assert_eq!(r.place_id.as_deref(), Some("ChIJfirst"));
@@ -592,7 +643,7 @@ mod tests {
     #[test]
     fn parse_missing_components_are_null_and_absent_partial_match_is_false() {
         // fake_ok_response has only a locality component and no partial_match.
-        let r = parse_google_response("raw", "RAW", "KEY", "h", &fake_ok_response("x", -43.5, 172.6));
+        let r = parse_google_response("raw", "RAW", "KEY", "h", "2026-01-01T00:00:00Z", &fake_ok_response("x", -43.5, 172.6));
 
         assert_eq!(r.partial_match, Some(false), "Google omits the field for exact matches");
         assert_eq!(r.locality.as_deref(), Some("Sampleton"));
@@ -604,7 +655,7 @@ mod tests {
 
     #[test]
     fn parse_zero_results_has_no_result_fields_but_counts_zero() {
-        let r = parse_google_response("raw", "RAW", "KEY", "h", &fake_zero_results_response());
+        let r = parse_google_response("raw", "RAW", "KEY", "h", "2026-01-01T00:00:00Z", &fake_zero_results_response());
 
         assert_eq!(r.n_results, Some(0));
         assert!(r.partial_match.is_none() && r.result_types.is_none() && r.country.is_none());

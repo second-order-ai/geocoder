@@ -66,8 +66,9 @@ pub fn load_cache_from_addresses(
 /// Save a single geocoding response to the cache.
 ///
 /// Writes the full JSON to `{cache_dir}/{hash}.json` and appends to `_manifest.csv`.
-/// The request parameters are recorded in the JSON under `_request`, so a cache
-/// file says how it was produced.
+/// The request parameters and the time of the request (`requested_at`, UTC,
+/// ISO 8601) are recorded in the JSON under `_request`, so a cache file says
+/// how and when it was produced.
 pub fn save_response(
     cache_dir: &Path,
     dedup_key: &str,
@@ -82,7 +83,13 @@ pub fn save_response(
     let json_path = cache_dir.join(format!("{}.json", hash));
     let mut response_json = response_json.clone();
     if let Some(obj) = response_json.as_object_mut() {
-        obj.insert("_request".to_string(), serde_json::to_value(params)?);
+        // The key parameters, plus when the request was made. The time is not
+        // part of the key, so it lives only here.
+        let mut request = serde_json::to_value(params)?;
+        request["requested_at"] = chrono::Utc::now()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            .into();
+        obj.insert("_request".to_string(), request);
     }
     let json_str = serde_json::to_string_pretty(&response_json)?;
     fs::write(&json_path, json_str)?;
@@ -252,10 +259,39 @@ mod tests {
         save_response(&cache_dir, "K1", "h1", "k1", &resp, &RequestParams::new(Some("nz"))).unwrap();
         save_response(&cache_dir, "K2", "h2", "k2", &resp, &RequestParams::new(None)).unwrap();
 
-        assert_eq!(read_json(&cache_dir.join("h1.json"))["_request"], json!({"country": "NZ"}));
-        assert_eq!(read_json(&cache_dir.join("h2.json"))["_request"], json!({}));
+        let (r1, r2) = (read_json(&cache_dir.join("h1.json")), read_json(&cache_dir.join("h2.json")));
+        assert_eq!(r1["_request"]["country"], "NZ");
+        assert!(r2["_request"].get("country").is_none());
+        assert_eq!(r2["_request"].as_object().unwrap().len(), 1, "only requested_at");
         // The rest of Google's response is untouched.
         assert_eq!(read_json(&cache_dir.join("h1.json"))["results"], resp["results"]);
+    }
+
+    #[test]
+    fn save_records_when_the_request_was_made() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let resp = fake_google_response("OK", "x", -43.5, 172.6);
+
+        let before = chrono::Utc::now().timestamp();
+        save_response(&cache_dir, "K", "h", "k", &resp, &RequestParams::default()).unwrap();
+        let after = chrono::Utc::now().timestamp();
+
+        let at = read_json(&cache_dir.join("h.json"))["_request"]["requested_at"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(at.ends_with('Z'), "UTC: {at}");
+        let t = chrono::DateTime::parse_from_rfc3339(&at).unwrap().timestamp();
+        assert!((before..=after).contains(&t), "{at}");
+    }
+
+    #[test]
+    fn the_request_time_is_not_part_of_the_cache_key() {
+        // Same address and params, saved at different moments: same file.
+        let a = cache_hash("K", &RequestParams::new(Some("NZ")));
+        assert_eq!(a, cache_hash("K", &RequestParams::new(Some("NZ"))));
+        assert!(!serde_json::to_string(&RequestParams::new(Some("NZ"))).unwrap().contains("requested_at"));
     }
 
     // ── load_cache_from_addresses ─────────────────────────────────────

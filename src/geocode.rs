@@ -446,7 +446,8 @@ mod tests {
         let saved: Value =
             serde_json::from_str(&std::fs::read_to_string(tmp.path().join(format!("{hash}.json"))).unwrap()).unwrap();
         assert_eq!(saved["status"], "OK");
-        assert_eq!(saved["_request"], serde_json::json!({"country": "NZ"}));
+        assert_eq!(saved["_request"]["country"], "NZ");
+        assert!(saved["_request"]["requested_at"].is_string());
     }
 
     #[tokio::test]
