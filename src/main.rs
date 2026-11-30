@@ -4,6 +4,9 @@ mod extract;
 mod geocode;
 mod input;
 mod pacer;
+mod places;
+#[cfg(test)]
+mod testing;
 mod types;
 
 use std::path::PathBuf;

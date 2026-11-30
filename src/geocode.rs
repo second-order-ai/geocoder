@@ -336,7 +336,7 @@ impl GeocoderClient {
     }
 }
 
-enum Outcome {
+pub(crate) enum Outcome {
     Ok,
     Zero,
     Failed(Failure),
@@ -349,8 +349,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tempfile::TempDir;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     fn ok_body(formatted: &str) -> String {
         serde_json::json!({
@@ -375,38 +373,9 @@ mod tests {
     async fn fake_server(
         respond: impl Fn(usize, &str) -> String + Send + Sync + 'static,
     ) -> (String, Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}/maps/api/geocode/json", listener.local_addr().unwrap());
-        let hits = Arc::new(AtomicUsize::new(0));
-        let respond = Arc::new(respond);
-        let counter = Arc::clone(&hits);
-        tokio::spawn(async move {
-            loop {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let respond = Arc::clone(&respond);
-                let n = counter.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut chunk = [0u8; 1024];
-                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                        let read = sock.read(&mut chunk).await.unwrap();
-                        if read == 0 {
-                            return;
-                        }
-                        buf.extend_from_slice(&chunk[..read]);
-                    }
-                    let text = String::from_utf8_lossy(&buf);
-                    let body = respond(n, text.lines().next().unwrap_or(""));
-                    let reply = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(reply.as_bytes()).await;
-                });
-            }
-        });
-        (base_url, hits)
+        let (addr, hits) =
+            crate::testing::serve(move |n, request| (200, respond(n, request.lines().next().unwrap_or("")))).await;
+        (format!("http://{addr}/maps/api/geocode/json"), hits)
     }
 
     fn client(base_url: String, concurrency: usize) -> GeocoderClient {

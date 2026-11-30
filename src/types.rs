@@ -11,7 +11,7 @@ pub struct Row {
 }
 
 /// A raw address record read from the input CSV.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AddressInput {
     /// Original address exactly as it appears in the source data.
     pub address_raw: String,
