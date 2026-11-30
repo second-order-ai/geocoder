@@ -1,5 +1,62 @@
-use serde::Serialize;
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
+
+/// A viewport in decimal degrees, written `S,W,N,E`: south latitude, west
+/// longitude, north latitude, east longitude. Sent to Google as a soft bias,
+/// never a filter. West may be greater than east for a box across the
+/// antimeridian.
+///
+/// It is shown, and serialised into the cache key, in one canonical form (the
+/// numbers as Rust prints them, no spaces), so `-41.30, 174.70,...` and
+/// `-41.3,174.7,...` share a cache entry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bounds {
+    pub south: f64,
+    pub west: f64,
+    pub north: f64,
+    pub east: f64,
+}
+
+impl FromStr for Bounds {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bad = |why: &str| format!("bounds must be S,W,N,E in decimal degrees ({why}), got '{s}'");
+        let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+        let [south, west, north, east] = parts[..] else {
+            return Err(bad("four numbers"));
+        };
+        let num = |v: &str| v.parse::<f64>().map_err(|_| bad("not a number"));
+        let b = Bounds { south: num(south)?, west: num(west)?, north: num(north)?, east: num(east)? };
+        let lat = |v: f64| (-90.0..=90.0).contains(&v);
+        let lng = |v: f64| (-180.0..=180.0).contains(&v);
+        if !(lat(b.south) && lat(b.north)) {
+            return Err(bad("latitude must be within -90 and 90"));
+        }
+        if !(lng(b.west) && lng(b.east)) {
+            return Err(bad("longitude must be within -180 and 180"));
+        }
+        if b.south > b.north {
+            return Err(bad("south must not be above north"));
+        }
+        Ok(b)
+    }
+}
+
+impl fmt::Display for Bounds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{},{},{},{}", self.south, self.west, self.north, self.east)
+    }
+}
+
+impl Serialize for Bounds {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
 
 /// Clean a raw address string for display and geocoding.
 ///
@@ -46,6 +103,10 @@ pub struct RequestParams {
     /// bias and the `components=country:` filter.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub country: Option<String>,
+    /// Viewport bias (`bounds=`). Differs per row, so it is set with
+    /// [`RequestParams::with_bounds`] on a copy for each address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<Bounds>,
 }
 
 impl RequestParams {
@@ -54,7 +115,12 @@ impl RequestParams {
         let country = country
             .map(|c| c.trim().to_uppercase())
             .filter(|c| !c.is_empty());
-        Self { country }
+        Self { country, bounds: None }
+    }
+
+    /// These parameters for one row, with its bounds.
+    pub fn with_bounds(&self, bounds: Option<Bounds>) -> Self {
+        Self { bounds, ..self.clone() }
     }
 }
 
@@ -351,5 +417,66 @@ mod tests {
         let json = |p: &RequestParams| serde_json::to_value(p).unwrap();
         assert_eq!(json(&RequestParams::new(Some("nz"))), serde_json::json!({"country": "NZ"}));
         assert_eq!(json(&RequestParams::new(None)), serde_json::json!({}));
+    }
+
+    // ── Bounds ─────────────────────────────────────────────────────────
+
+    const WELLINGTON: &str = "-41.4,174.6,-41.1,175.2";
+
+    #[test]
+    fn bounds_parse_and_display_in_one_canonical_form() {
+        let b: Bounds = " -41.40, 174.6 ,-41.1,175.20".parse().unwrap();
+        assert_eq!(b, Bounds { south: -41.4, west: 174.6, north: -41.1, east: 175.2 });
+        assert_eq!(b.to_string(), WELLINGTON);
+        assert_eq!(WELLINGTON.parse::<Bounds>().unwrap().to_string(), WELLINGTON);
+    }
+
+    #[test]
+    fn bounds_reject_bad_values_and_say_why() {
+        for (text, why) in [
+            ("1,2,3", "four numbers"),
+            ("1,2,3,4,5", "four numbers"),
+            ("a,2,3,4", "not a number"),
+            ("-41,174,nan,175", "latitude"),
+            ("-91,174,-41,175", "latitude"),
+            ("-41,181,-40,175", "longitude"),
+            ("-40,174,-41,175", "south must not be above north"),
+            ("", "four numbers"),
+        ] {
+            let err = text.parse::<Bounds>().unwrap_err();
+            assert!(err.contains(why) && err.contains(&format!("'{text}'")), "{text}: {err}");
+        }
+    }
+
+    #[test]
+    fn bounds_may_cross_the_antimeridian() {
+        assert!("-17,179,-16,-179".parse::<Bounds>().is_ok());
+    }
+
+    #[test]
+    fn bounds_without_a_value_leave_the_cache_key_unchanged() {
+        let nz = RequestParams::new(Some("NZ"));
+        assert_eq!(
+            cache_hash("17 EXAMPLE DRIVE", &nz.with_bounds(None)),
+            cache_hash("17 EXAMPLE DRIVE", &nz)
+        );
+        assert_eq!(
+            cache_hash("17 EXAMPLE DRIVE", &RequestParams::default().with_bounds(None)),
+            LEGACY_HASH
+        );
+    }
+
+    #[test]
+    fn bounds_are_part_of_the_cache_key_and_the_request_record() {
+        let b = Some(WELLINGTON.parse().unwrap());
+        let other = Some("-37.2,174.4,-36.6,175.1".parse().unwrap());
+        let nz = RequestParams::new(Some("NZ"));
+        let hash = |p: &RequestParams| cache_hash("17 EXAMPLE DRIVE", p);
+        assert_ne!(hash(&nz.with_bounds(b)), hash(&nz));
+        assert_ne!(hash(&nz.with_bounds(b)), hash(&nz.with_bounds(other)));
+        assert_eq!(
+            serde_json::to_value(nz.with_bounds(b)).unwrap(),
+            serde_json::json!({"country": "NZ", "bounds": WELLINGTON})
+        );
     }
 }
