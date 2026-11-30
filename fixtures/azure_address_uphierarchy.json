@@ -1,0 +1,50 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          172.83441162109375,
+          -41.500083923339844
+        ]
+      },
+      "bbox": [
+        166.5886993408203,
+        -52.62089157104492,
+        178.4818878173828,
+        -34.25102615356445
+      ],
+      "properties": {
+        "type": "CountryRegion",
+        "confidence": "Low",
+        "matchCodes": [
+          "UpHierarchy"
+        ],
+        "geocodePoints": [
+          {
+            "calculationMethod": "",
+            "usageTypes": [
+              "Display"
+            ],
+            "geometry": {
+              "type": "Point",
+              "coordinates": [
+                172.83441162109375,
+                -41.500083923339844
+              ]
+            }
+          }
+        ],
+        "address": {
+          "countryRegion": {
+            "name": "New Zealand",
+            "ISO": "NZ"
+          },
+          "formattedAddress": "New Zealand"
+        }
+      }
+    }
+  ]
+}

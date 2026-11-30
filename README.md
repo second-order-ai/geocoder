@@ -1,6 +1,6 @@
 # geocoder
 
-Geocode addresses via the Google Maps Geocoding API, with a local JSON cache.
+Geocode addresses via the Google Maps Geocoding API (and, as a second provider, Azure Maps), with a local JSON cache.
 
 Published for internal reuse across projects rather than as a supported open
 source project. It is small and deliberately unclever: read a CSV or Parquet
@@ -307,6 +307,125 @@ The same columns as `extract`, so the two can be stacked, with `source` =
 - `location_type` and `partial_match` are always null: Places does not return them.
 - `geocoded_at` is when the details were fetched (the search, for
   `ZERO_RESULTS`); `cache_hash` is the search's cache file name.
+
+## Azure Maps
+
+`azure` and `extract-azure` add a second, independent provider: Azure Maps,
+which serves TomTom data. Every other command asks Google; this one never does.
+It has two modes, one per question.
+
+```bash
+export AZURE_MAPS_KEY=op://vault/item/credential      # or the key itself
+op run -- geocoder azure --mode address \
+    --input sites.parquet --bounds-column bounds \
+    --cache-dir ./geocode_cache --country NZ --qps 20
+
+geocoder extract-azure --mode address \
+    --input sites.parquet --bounds-column bounds \
+    --cache-dir ./geocode_cache --country NZ --output azure_address.parquet
+```
+
+`--mode poi` is the same with a business name in `address_raw`. The options are
+those of `geocode` and `places`: `--address-column`, `--country`, `--concurrency`,
+`--qps` (default 20 here), `--max-requests`, `--dry-run`, `--verbose`, and
+`--bounds`/`--bounds-column` (also spelled `--bias`/`--bias-column`).
+`extract-azure` must be given the same `--mode`, `--country` and bounds
+options. Exit codes are as for `geocode`: 0 all cached, 1 stopped early, 2 some
+queries uncached.
+
+### Which API, and why
+
+Azure Maps Search has three versions
+([overview](https://learn.microsoft.com/en-us/azure/azure-maps/rest-api-azure-maps)):
+1.0 (`/search/address`, `/search/fuzzy`, `/search/poi`), 2023-06-01, and
+**2026-01-01** (the latest; `/geocode`, `/geocode:batch`, `/reverseGeocode`,
+`/geocode:autocomplete`, `/polygon`).
+
+- **`address`: Search 2026-01-01, `GET https://atlas.microsoft.com/geocode`**
+  ([Get Geocoding](https://learn.microsoft.com/en-us/rest/api/maps/search/get-geocoding?view=rest-maps-2026-01-01)).
+  It is the current, supported address geocoder. With `--country` the text goes
+  as `addressLine` with `countryRegion`; without, as `query`. `query` cannot be
+  combined with `countryRegion` (the API answers 400 and says so), which is why
+  a country needs the structured form. The bounds go as `bbox=W,S,E,N`, a soft
+  bias. `top=5`.
+- **`poi`: Search 1.0, `GET https://atlas.microsoft.com/search/poi/json`**
+  ([Get Search POI](https://learn.microsoft.com/en-us/rest/api/maps/search/get-search-poi?view=rest-maps-1.0)).
+  The 2026-01-01 version has no operation that finds a business by name: its
+  operations are geocode, reverse geocode, batch, autocomplete and polygon. So
+  version 1.0 is the only endpoint with free-text POI search, a location bias
+  and a country filter (`countrySet=NZ`). The bias is the centre of the bounds
+  as `lat`/`lon`; no `radius` is sent, because a radius excludes results rather
+  than biasing them. `limit=5`.
+
+Retirement: as of 2026-11-30 I found no announced retirement date for Search
+1.0. A Microsoft Q&A answer from March 2026 says there is no timeline yet
+([thread](https://learn.microsoft.com/en-us/answers/questions/5806327/azure-maps-search-api-v1-0-deprecation-timeline-an));
+Route and Traffic 1.0 have a date (31 March 2028) and Render 1.0 has one
+(17 September 2026), so Search may follow. The pages list the 1.0 `score` and
+`queryType` fields as deprecated. The POI mode is therefore on the older API
+by necessity; the day Microsoft ships a POI search in the new version, change
+`Mode::Poi` in `src/azure.rs` and the key prefix changes the cache with it.
+
+Because the two modes use two versions, they return different vocabularies:
+`address` gives the 2026-01-01 types (`Address`, `RoadBlock`, `RoadIntersection`,
+`Neighborhood`, `PopulatedPlace`, `Postcode1`, `AdminDivision1`, `AdminDivision2`,
+`CountryRegion`) with `confidence` and `matchCodes`; `poi` gives the 1.0 types
+(`POI`, `Point Address`, `Address Range`, `Street`, `Geography`, `Cross Street`)
+with a `score`.
+
+### The key
+
+`AZURE_MAPS_KEY`, from the environment only (use `op run`); `.env` is not read
+for it. It is sent in the `subscription-key` **header**, marked sensitive, never
+in the URL, so no URL, log line or reqwest error can carry it. Anything Azure
+echoes in an error message has the key replaced with `[redacted]`. It is not in
+the cache key or any cache file.
+
+### Cache
+
+Under `--cache-dir`, in `azure_address/` and `azure_poi/`, one JSON file per
+query: Azure's response with `_request` added. The key hashes the cleaned,
+upper-cased text, the country and the row's bounds as for Google, **after a
+prefix** of provider, mode and API version (`azure/address/geocode-2026-01-01`,
+`azure/poi/search-1.0`). The folder and the prefix both keep Azure out of
+Google's files, and an address answer out of a POI one. A 200 with no results
+is a final answer and is cached (`ZERO_RESULTS`); any error is not.
+
+### Errors and the rate
+
+401 and 403 (bad key, no access) stop the run at once. 429 and 5xx are retried
+up to five times, waiting `Retry-After` if Azure sends it, else 1, 2, 4, 8 and
+16 seconds; a 429 that outlasts that stops the run. Every retry counts against
+`--qps`. The run summary prints the requests sent and how many were 429.
+Any other 4xx (a bad request) leaves that one query uncached.
+
+### Output of `extract-azure`
+
+The columns of `extract` in the same order, so the outputs stack, then these.
+`source` is `azure_address` or `azure_poi`; `geocode_status` is `OK`,
+`ZERO_RESULTS` or `NOT_CACHED`; `n_results` is how many results came back and
+everything else comes from the first.
+
+| column | meaning |
+| --- | --- |
+| `google_formatted_address` | Azure's `formattedAddress` (`freeformAddress` for `poi`). The name is Google's, kept for stacking |
+| `latitude`, `longitude` | `address`: the `Display` geocode point. `poi`: `position` |
+| `location_type` | Azure's precision in Google's words: `ROOFTOP` (type `Address` with method `Rooftop`; `Point Address`), `RANGE_INTERPOLATED` (`Interpolation`, `InterpolationOffset`; `Address Range`), `GEOMETRIC_CENTER` (`Parcel`; `RoadBlock`, `RoadIntersection`, `Street`, `Cross Street`), `APPROXIMATE` (every coarser type). Null for a `POI`, as for Places |
+| `place_id` | Azure's result `id` (`poi` only; `/geocode` gives none) |
+| `partial_match` | `address`: true when `matchCodes` has `UpHierarchy` (Azure answered with a coarser place than asked). Null for `poi` |
+| `result_types` | `address`: the Azure `type`. `poi`: the categories |
+| `street_number`, `route`, `sublocality`, `locality`, `administrative_area_level_1`, `postal_code`, `country` | `streetNumber`, `streetName`, `neighborhood` (`municipalitySubdivision` for poi), `locality` (`municipality`, or `localName` when `municipality` is a list), first `adminDistricts` name (`countrySubdivision`), `postalCode`, country name |
+| `azure_type` | the raw type, as above |
+| `azure_confidence` | `High`, `Medium` or `Low` (`address` only) |
+| `azure_match_codes` | `Good`, `Ambiguous`, `UpHierarchy`, comma-joined (`address` only) |
+| `azure_calculation_method` | `Rooftop`, `Interpolation`, `InterpolationOffset`, `Parcel` (`address` only) |
+| `azure_score` | Azure's relative score (`poi` only; deprecated by Azure) |
+| `poi_name`, `poi_categories` | the POI's name and its categories, comma-joined (`poi` only) |
+
+A structured query with a country never comes back empty: text Azure cannot
+place falls back up the hierarchy, usually to the country itself
+(`azure_type` `CountryRegion`, confidence `Low`, `partial_match` true). Filter
+on `azure_type` or `partial_match` before treating a point as a site.
 
 ## Credentials
 

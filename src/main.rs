@@ -1,4 +1,5 @@
 mod address;
+mod azure;
 mod cache;
 mod extract;
 mod geocode;
@@ -143,8 +144,108 @@ struct PlacesArgs {
     api_base_url: Option<String>,
 }
 
+/// Options of the `azure` command.
+#[derive(clap::Args)]
+struct AzureArgs {
+    /// address: geocode an address (Search 2026-01-01); poi: find a business
+    /// by name (Search 1.0)
+    #[arg(long, value_enum)]
+    mode: azure::Mode,
+
+    /// Input queries: a .csv or .parquet file, chosen by extension
+    #[arg(short, long, default_value = "data/04_feature/addresses_to_geocode.csv")]
+    input: PathBuf,
+
+    /// Name of the column holding the address or business name
+    #[arg(long, default_value = "address_raw")]
+    address_column: String,
+
+    /// Cache directory; results go in azure_address/ or azure_poi/ inside it
+    #[arg(short, long, default_value = "data/04_feature/geocode_cache")]
+    cache_dir: PathBuf,
+
+    /// Max concurrent API requests
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..))]
+    concurrency: u32,
+
+    /// Max requests started per second
+    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
+    qps: u32,
+
+    /// Max API requests to make (for testing; 0 = unlimited)
+    #[arg(long, default_value_t = 0)]
+    max_requests: usize,
+
+    /// Country code: `countryRegion` (address) or `countrySet` (poi).
+    /// Also settable as GEOCODER_COUNTRY.
+    #[arg(long, env = "GEOCODER_COUNTRY")]
+    country: Option<String>,
+
+    /// Area bias as S,W,N,E: `bbox` (address) or its centre as lat/lon (poi).
+    /// Soft. A value in --bounds-column overrides it per row.
+    #[arg(long, alias = "bias", allow_hyphen_values = true)]
+    bounds: Option<Bounds>,
+
+    /// Column holding a per-row bias in the same S,W,N,E format
+    #[arg(long, alias = "bias-column")]
+    bounds_column: Option<String>,
+
+    /// Show the counts without making API calls (needs no key)
+    #[arg(long)]
+    dry_run: bool,
+
+    /// With --dry-run, list every query that would be sent (otherwise the first 20)
+    #[arg(long)]
+    verbose: bool,
+
+    /// Send requests here instead of https://atlas.microsoft.com (for tests
+    /// against a fake server)
+    #[arg(long, env = "GEOCODER_API_BASE_URL", hide = true)]
+    api_base_url: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum Commands {
+    /// Geocode addresses or find businesses with Azure Maps (TomTom data),
+    /// cached in azure_address/ or azure_poi/
+    Azure(AzureArgs),
+
+    /// Extract cached Azure Maps results into a Parquet file: the columns of
+    /// `extract`, then the Azure ones
+    ExtractAzure {
+        /// address or poi, as given to `azure`
+        #[arg(long, value_enum)]
+        mode: azure::Mode,
+
+        /// Input queries: a .csv or .parquet file, as given to `azure`
+        #[arg(short, long, default_value = "data/04_feature/addresses_to_geocode.csv")]
+        input: PathBuf,
+
+        /// Name of the column holding the address or business name
+        #[arg(long, default_value = "address_raw")]
+        address_column: String,
+
+        /// Cache directory, as given to `azure`
+        #[arg(short, long, default_value = "data/04_feature/geocode_cache")]
+        cache_dir: PathBuf,
+
+        /// Output Parquet file
+        #[arg(short, long, default_value = "data/04_feature/azure_addresses.parquet")]
+        output: PathBuf,
+
+        /// The `azure --country` it was run with (part of the cache key)
+        #[arg(long, env = "GEOCODER_COUNTRY")]
+        country: Option<String>,
+
+        /// The `azure --bounds` it was run with
+        #[arg(long, alias = "bias", allow_hyphen_values = true)]
+        bounds: Option<Bounds>,
+
+        /// The `azure --bounds-column` it was run with
+        #[arg(long, alias = "bias-column")]
+        bounds_column: Option<String>,
+    },
+
     /// Geocode addresses: fetch from Google API, save full JSON to cache
     Geocode(GeocodeArgs),
 
@@ -244,6 +345,15 @@ async fn main() -> anyhow::Result<ExitCode> {
         }
         Commands::Places(args) => {
             return Ok(ExitCode::from(cmd_places(args).await?));
+        }
+        Commands::Azure(args) => {
+            return Ok(ExitCode::from(cmd_azure(args).await?));
+        }
+        Commands::ExtractAzure { mode, input, address_column, cache_dir, output, country, bounds, bounds_column } => {
+            let rows = input::read_rows(&input, &address_column, bounds_column.as_deref(), bounds)?;
+            let params = RequestParams::new(country.as_deref());
+            let records = azure::extract_azure(rows, mode, &cache_dir, &output, &params)?;
+            report_extract(&records);
         }
         Commands::ExtractPlaces { input, address_column, cache_dir, output, country, bias, bias_column } => {
             let rows = input::read_rows(&input, &address_column, bias_column.as_deref(), bias)?;
@@ -514,6 +624,75 @@ async fn cmd_places(args: PlacesArgs) -> anyhow::Result<u8> {
         summary.zero,
         summary.failed.len(),
         summary.not_sent
+    );
+    report_failures(&summary);
+    exit_code(&summary)
+}
+
+/// Environment variable holding the Azure Maps key. Read from the environment
+/// only (inject it with `op run`); never from a file, never logged.
+const AZURE_KEY_VAR: &str = "AZURE_MAPS_KEY";
+
+async fn cmd_azure(args: AzureArgs) -> anyhow::Result<u8> {
+    let AzureArgs {
+        mode,
+        input,
+        address_column,
+        cache_dir,
+        concurrency,
+        qps,
+        max_requests,
+        country,
+        bounds,
+        bounds_column,
+        dry_run,
+        verbose,
+        api_base_url,
+    } = args;
+    let rows = input::read_rows(&input, &address_column, bounds_column.as_deref(), bounds)?;
+    let addresses = input::dedup_addresses(rows);
+    info!("Read {} unique queries from {}", addresses.len(), input.display());
+
+    let params = RequestParams::new(country.as_deref());
+    let todo = azure::plan(mode, &addresses, &cache_dir, &params);
+    let to_fetch = if max_requests > 0 { todo.len().min(max_requests) } else { todo.len() };
+    println!(
+        "Unique queries:   {}\nAlready cached:   {}\nTo fetch:         {}\nEstimated cost:   not estimated (see Azure Maps pricing for your plan)",
+        addresses.len(),
+        addresses.len() - todo.len(),
+        to_fetch
+    );
+    if max_requests > 0 && todo.len() > to_fetch {
+        println!("(limited to {} requests by --max-requests)", max_requests);
+    }
+    if dry_run {
+        println!("DRY RUN: nothing was sent. Queries that would be sent:");
+        let wanted: Vec<&str> = todo.iter().take(to_fetch).map(|a| a.address_clean.as_str()).collect();
+        for line in address_listing(&wanted, verbose) {
+            println!("{}", line);
+        }
+        return Ok(EXIT_OK);
+    }
+    if to_fetch == 0 {
+        info!("Nothing to fetch — all queries are cached.");
+        return Ok(EXIT_OK);
+    }
+
+    let api_key = std::env::var(AZURE_KEY_VAR).map_err(|_| anyhow::anyhow!("{AZURE_KEY_VAR} not set (inject it with `op run`)"))?;
+    let mut client = azure::AzureClient::new(api_key, mode, concurrency as usize, qps, country);
+    if let Some(url) = api_base_url {
+        client = client.with_base_url(url);
+    }
+    let max_req = if max_requests > 0 { Some(max_requests) } else { None };
+    let summary = client.run(&addresses, &cache_dir, max_req).await;
+    info!(
+        "Azure summary: {} OK, {} ZERO_RESULTS (both cached), {} not cached, {} not sent; {} requests sent, {} were 429",
+        summary.ok,
+        summary.zero,
+        summary.failed.len(),
+        summary.not_sent,
+        client.requests(),
+        client.throttled()
     );
     report_failures(&summary);
     exit_code(&summary)

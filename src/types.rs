@@ -77,6 +77,33 @@ pub struct GeocodedAddress {
     pub country: Option<String>,
     /// The bounds the address was asked with, in `S,W,N,E` form. Null for none.
     pub bounds: Option<String>,
-    /// Where the row came from: `geocoding` or `places`.
+    /// Where the row came from: `geocoding`, `places`, `azure_address` or
+    /// `azure_poi`.
     pub source: String,
+    /// Azure Maps' own fields, set only on rows from the `azure` sources.
+    #[serde(skip)]
+    pub azure: Option<AzureFields>,
+}
+
+/// What Azure Maps returns that has no Google column: its raw match type and
+/// confidence, and for a POI its name and categories. Written as extra
+/// columns after `source` in the Azure extracts only.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AzureFields {
+    /// Raw result type: `Address`, `RoadBlock`, `PopulatedPlace`, ... (Search
+    /// 2026-01-01) or `Point Address`, `Street`, `POI`, ... (Search 1.0).
+    pub azure_type: Option<String>,
+    /// `High`, `Medium` or `Low` (2026-01-01 only).
+    pub azure_confidence: Option<String>,
+    /// `Good`, `Ambiguous`, `UpHierarchy`, comma-joined (2026-01-01 only).
+    pub azure_match_codes: Option<String>,
+    /// `Rooftop`, `Interpolation`, `Parcel`, ... of the first geocode point
+    /// (2026-01-01 only).
+    pub azure_calculation_method: Option<String>,
+    /// Relative match score (Search 1.0, deprecated by Azure but still sent).
+    pub azure_score: Option<f64>,
+    /// POI name (POI mode).
+    pub poi_name: Option<String>,
+    /// POI categories, comma-joined (POI mode).
+    pub poi_categories: Option<String>,
 }

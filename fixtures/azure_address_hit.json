@@ -1,0 +1,74 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "geometry": {
+        "type": "Point",
+        "coordinates": [
+          174.8996331,
+          -37.0236046
+        ]
+      },
+      "bbox": [
+        174.89318256288038,
+        -37.027467317570675,
+        174.9060836371196,
+        -37.01974188242932
+      ],
+      "properties": {
+        "type": "Address",
+        "confidence": "High",
+        "matchCodes": [
+          "Good"
+        ],
+        "geocodePoints": [
+          {
+            "calculationMethod": "Rooftop",
+            "usageTypes": [
+              "Display"
+            ],
+            "geometry": {
+              "type": "Point",
+              "coordinates": [
+                174.8996331,
+                -37.0236046
+              ]
+            }
+          },
+          {
+            "calculationMethod": "Rooftop",
+            "usageTypes": [
+              "Route"
+            ],
+            "geometry": {
+              "type": "Point",
+              "coordinates": [
+                174.8994675,
+                -37.0232958
+              ]
+            }
+          }
+        ],
+        "address": {
+          "addressLine": "1 Alfriston Road",
+          "streetName": "Alfriston Road",
+          "streetNumber": "1",
+          "postalCode": "2102",
+          "neighborhood": "Manurewa",
+          "locality": "Auckland",
+          "formattedAddress": "1 Alfriston Road, Manurewa, Auckland 2102, New Zealand",
+          "countryRegion": {
+            "name": "New Zealand",
+            "ISO": "NZ"
+          },
+          "adminDistricts": [
+            {
+              "shortName": "Auckland"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

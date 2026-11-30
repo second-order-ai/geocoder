@@ -17,7 +17,7 @@ use tracing::info;
 
 use crate::address::{clean_address, dedup_key, RequestParams};
 use crate::places;
-use crate::types::{AddressInput, GeocodedAddress, Row};
+use crate::types::{AddressInput, AzureFields, GeocodedAddress, Row};
 
 /// Extract structured fields from cached JSON responses, for the rows of the
 /// input file (see [`crate::input::read_rows`]).
@@ -158,7 +158,7 @@ pub fn extract_rows(
 
     info!("Extracted {} records from cache", records.len());
 
-    write_parquet(&records, output_path)?;
+    write_parquet(&records, output_path, source.starts_with("azure"))?;
     info!("Wrote Parquet to {}", output_path.display());
 
     Ok(records)
@@ -166,7 +166,7 @@ pub fn extract_rows(
 
 /// When a cached response was fetched: `_request.requested_at`, or for entries
 /// written before that was recorded, the modified time of the file.
-fn geocoded_at(json: &serde_json::Value, path: &Path) -> String {
+pub(crate) fn geocoded_at(json: &serde_json::Value, path: &Path) -> String {
     if let Some(at) = json["_request"]["requested_at"].as_str() {
         return at.to_string();
     }
@@ -251,9 +251,9 @@ fn parse_google_response(
 
 /// The Parquet schema. Existing columns first, in their original order, so
 /// readers that go by position still work; new columns after.
-fn parquet_schema() -> Schema {
+fn parquet_schema(with_azure: bool) -> Schema {
     let text = |name: &str, nullable| Field::new(name, DataType::Utf8, nullable);
-    Schema::new(vec![
+    let mut fields = vec![
         text("address_raw", false),
         text("address_clean", false),
         text("google_formatted_address", true),
@@ -277,17 +277,30 @@ fn parquet_schema() -> Schema {
         text("country", true),
         text("bounds", true),
         text("source", false),
-    ])
+    ];
+    if with_azure {
+        fields.extend([
+            text("azure_type", true),
+            text("azure_confidence", true),
+            text("azure_match_codes", true),
+            text("azure_calculation_method", true),
+            Field::new("azure_score", DataType::Float64, true),
+            text("poi_name", true),
+            text("poi_categories", true),
+        ]);
+    }
+    Schema::new(fields)
 }
 
 /// Write a slice of GeocodedAddress to a Parquet file.
-fn write_parquet(records: &[GeocodedAddress], path: &Path) -> anyhow::Result<()> {
-    let schema = Arc::new(parquet_schema());
+/// `with_azure` adds the Azure columns after `source`.
+fn write_parquet(records: &[GeocodedAddress], path: &Path, with_azure: bool) -> anyhow::Result<()> {
+    let schema = Arc::new(parquet_schema(with_azure));
 
     let text = |get: fn(&GeocodedAddress) -> Option<&str>| -> ArrayRef {
         Arc::new(StringArray::from_iter(records.iter().map(get)))
     };
-    let columns: Vec<ArrayRef> = vec![
+    let mut columns: Vec<ArrayRef> = vec![
         text(|r| Some(&r.address_raw)),
         text(|r| Some(&r.address_clean)),
         text(|r| r.google_formatted_address.as_deref()),
@@ -312,6 +325,20 @@ fn write_parquet(records: &[GeocodedAddress], path: &Path) -> anyhow::Result<()>
         text(|r| r.bounds.as_deref()),
         text(|r| Some(&r.source)),
     ];
+    if with_azure {
+        let azure = |get: fn(&AzureFields) -> Option<&str>| -> ArrayRef {
+            Arc::new(StringArray::from_iter(records.iter().map(|r| r.azure.as_ref().and_then(get))))
+        };
+        columns.extend([
+            azure(|a| a.azure_type.as_deref()),
+            azure(|a| a.azure_confidence.as_deref()),
+            azure(|a| a.azure_match_codes.as_deref()),
+            azure(|a| a.azure_calculation_method.as_deref()),
+            Arc::new(Float64Array::from_iter(records.iter().map(|r| r.azure.as_ref().and_then(|a| a.azure_score)))),
+            azure(|a| a.poi_name.as_deref()),
+            azure(|a| a.poi_categories.as_deref()),
+        ]);
+    }
     let batch = RecordBatch::try_new(schema.clone(), columns)?;
 
     if let Some(parent) = path.parent() {
@@ -375,6 +402,7 @@ fn read_parquet(path: &Path) -> anyhow::Result<Vec<GeocodedAddress>> {
                 country: opt(&country, i),
                 bounds: opt(&bounds, i),
                 source: source.value(i).to_string(),
+                azure: None,
             });
         }
     }
@@ -541,6 +569,7 @@ mod tests {
                 country: Some("New Zealand".to_string()),
                 bounds: Some("-41.4,174.6,-41.1,175.2".to_string()),
                 source: "geocoding".to_string(),
+                azure: None,
             },
             GeocodedAddress {
                 address_raw: "Nowhere St".to_string(),
@@ -555,7 +584,7 @@ mod tests {
             },
         ];
 
-        write_parquet(&records, &output).unwrap();
+        write_parquet(&records, &output, false).unwrap();
         assert!(output.exists());
 
         let loaded = read_parquet(&output).unwrap();
@@ -598,7 +627,7 @@ mod tests {
             ..Default::default()
         }];
 
-        write_parquet(&records, &output).unwrap();
+        write_parquet(&records, &output, false).unwrap();
         assert!(output.exists());
     }
 
@@ -607,7 +636,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let output = tmp.path().join("empty.parquet");
 
-        write_parquet(&[], &output).unwrap();
+        write_parquet(&[], &output, false).unwrap();
         assert!(output.exists());
 
         let loaded = read_parquet(&output).unwrap();
@@ -846,7 +875,7 @@ mod tests {
     fn output_schema_has_the_documented_columns_and_types() {
         let tmp = TempDir::new().unwrap();
         let out = tmp.path().join("out.parquet");
-        write_parquet(&[], &out).unwrap();
+        write_parquet(&[], &out, false).unwrap();
 
         let reader = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&out).unwrap()).unwrap();
         let described: Vec<String> = reader
