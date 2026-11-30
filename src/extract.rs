@@ -12,52 +12,6 @@ use tracing::info;
 use crate::address::{cache_hash, clean_address, dedup_key};
 use crate::types::GeocodedAddress;
 
-/// Extract structured fields from all cached JSON responses and write to Parquet.
-///
-/// **Manifest-based**: reads `_manifest.csv` from the cache directory.
-/// Prefer [`extract_from_csv`] which is robust against corrupt manifests.
-pub fn extract_to_parquet(
-    cache_dir: &Path,
-    output_path: &Path,
-) -> anyhow::Result<Vec<GeocodedAddress>> {
-    let manifest_path = cache_dir.join("_manifest.csv");
-    if !manifest_path.exists() {
-        anyhow::bail!(
-            "No cache manifest found at {}. Run 'geocode' first.",
-            manifest_path.display()
-        );
-    }
-
-    // Read manifest to get dedup_key, hash, address_raw
-    let mut rdr = csv::Reader::from_path(&manifest_path)?;
-    let mut records = Vec::new();
-
-    for result in rdr.records() {
-        let record = result?;
-        if record.len() >= 3 {
-            let dedup_key = record[0].to_string();
-            let hash = record[1].to_string();
-            let address_raw = record[2].to_string();
-            let json_path = cache_dir.join(format!("{}.json", hash));
-
-            if json_path.exists() {
-                let contents = fs::read_to_string(&json_path)?;
-                let json: serde_json::Value = serde_json::from_str(&contents)?;
-                let geocoded = parse_google_response(&address_raw, &dedup_key, &hash, &json);
-                records.push(geocoded);
-            }
-        }
-    }
-
-    info!("Extracted {} records from cache", records.len());
-
-    // Write to Parquet
-    write_parquet(&records, output_path)?;
-    info!("Wrote Parquet to {}", output_path.display());
-
-    Ok(records)
-}
-
 /// Extract structured fields from cached JSON responses, using the input CSV
 /// to reconstruct address → cache hash mappings.
 ///
@@ -236,8 +190,9 @@ fn write_parquet(records: &[GeocodedAddress], path: &Path) -> anyhow::Result<()>
     Ok(())
 }
 
-/// Read a Parquet file back into GeocodedAddress records (for testing / verification).
-pub fn read_parquet(path: &Path) -> anyhow::Result<Vec<GeocodedAddress>> {
+/// Read a Parquet file back into GeocodedAddress records (for tests).
+#[cfg(test)]
+fn read_parquet(path: &Path) -> anyhow::Result<Vec<GeocodedAddress>> {
     let file = fs::File::open(path)?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
     let reader = builder.build()?;
@@ -302,7 +257,6 @@ pub fn read_parquet(path: &Path) -> anyhow::Result<Vec<GeocodedAddress>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache;
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -503,99 +457,5 @@ mod tests {
 
         let loaded = read_parquet(&output).unwrap();
         assert!(loaded.is_empty());
-    }
-
-    // ── extract_to_parquet (full round-trip via cache) ────────────────
-
-    #[test]
-    fn extract_to_parquet_full_round_trip() {
-        let tmp = TempDir::new().unwrap();
-        let cache_dir = tmp.path().join("cache");
-        let output = tmp.path().join("output.parquet");
-
-        // Populate cache with two entries
-        let resp1 = fake_ok_response("12 Example Drive, Sampleton", -43.55, 172.60);
-        let resp2 = fake_zero_results_response();
-
-        cache::save_response(&cache_dir, "17 EXAMPLE DRIVE", "hash_a", "17 Example Drive", &resp1).unwrap();
-        cache::save_response(&cache_dir, "NOWHERE ST", "hash_b", "Nowhere St", &resp2).unwrap();
-
-        let records = extract_to_parquet(&cache_dir, &output).unwrap();
-        assert_eq!(records.len(), 2);
-
-        // Verify Parquet file was written
-        assert!(output.exists());
-
-        // Read back and verify
-        let loaded = read_parquet(&output).unwrap();
-        assert_eq!(loaded.len(), 2);
-
-        // Find the OK record (order may vary)
-        let ok_rec = loaded.iter().find(|r| r.geocode_status == "OK").unwrap();
-        assert_eq!(ok_rec.address_raw, "17 Example Drive");
-        assert_eq!(ok_rec.address_clean, "17 EXAMPLE DRIVE");
-        assert!((ok_rec.latitude.unwrap() - (-43.55)).abs() < 1e-6);
-
-        let zero_rec = loaded.iter().find(|r| r.geocode_status == "ZERO_RESULTS").unwrap();
-        assert_eq!(zero_rec.address_raw, "Nowhere St");
-        assert!(zero_rec.latitude.is_none());
-    }
-
-    #[test]
-    fn extract_to_parquet_missing_manifest_returns_error() {
-        let tmp = TempDir::new().unwrap();
-        let cache_dir = tmp.path().join("empty_cache");
-        let output = tmp.path().join("output.parquet");
-
-        // No cache directory exists → should error
-        let result = extract_to_parquet(&cache_dir, &output);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("No cache manifest"));
-    }
-
-    #[test]
-    fn extract_skips_entries_with_missing_json_files() {
-        let tmp = TempDir::new().unwrap();
-        let cache_dir = tmp.path().join("cache");
-        let output = tmp.path().join("output.parquet");
-
-        // Save one valid entry
-        let resp = fake_ok_response("Valid Address", -43.5, 172.6);
-        cache::save_response(&cache_dir, "VALID", "valid_hash", "Valid Address", &resp).unwrap();
-
-        // Manually append a manifest entry for a non-existent JSON file
-        let manifest = cache_dir.join("_manifest.csv");
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .open(&manifest)
-            .unwrap();
-        use std::io::Write;
-        writeln!(file, "GHOST,ghost_hash,Ghost Address").unwrap();
-
-        let records = extract_to_parquet(&cache_dir, &output).unwrap();
-        assert_eq!(records.len(), 1, "Should only extract the valid entry");
-        assert_eq!(records[0].address_raw, "Valid Address");
-    }
-
-    #[test]
-    fn extract_handles_address_with_special_characters() {
-        let tmp = TempDir::new().unwrap();
-        let cache_dir = tmp.path().join("cache");
-        let output = tmp.path().join("output.parquet");
-
-        let raw = "Unit 3, 4 Sample Way, Kingsford";
-        let key = "UNIT 3, 4 SAMPLE WAY, KINGSFORD";
-        let resp = fake_ok_response("Unit 3/4 Sample Way, Kingsford, Sampleton 8042", -43.55, 172.55);
-
-        cache::save_response(&cache_dir, key, "special_hash", raw, &resp).unwrap();
-
-        let records = extract_to_parquet(&cache_dir, &output).unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].address_raw, raw);
-        assert_eq!(records[0].address_clean, key);
-
-        // Verify Parquet round-trip preserves special characters
-        let loaded = read_parquet(&output).unwrap();
-        assert_eq!(loaded[0].address_raw, raw);
     }
 }

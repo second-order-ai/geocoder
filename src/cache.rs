@@ -8,39 +8,6 @@ use tracing::{debug, info};
 use crate::address::cache_hash;
 use crate::types::AddressInput;
 
-/// Load the cache manifest: a map from dedup_key → JSON file path.
-///
-/// Scans the cache directory for `.json` files and reads the companion
-/// `_manifest.csv` to reconstruct the mapping.
-///
-/// **Note**: Prefer [`load_cache_from_addresses`] which is robust against
-/// corrupt manifests from concurrent writes.
-pub fn load_cache(cache_dir: &Path) -> anyhow::Result<HashMap<String, PathBuf>> {
-    let manifest_path = cache_dir.join("_manifest.csv");
-    let mut map = HashMap::new();
-
-    if !manifest_path.exists() {
-        debug!("No cache manifest found at {}", manifest_path.display());
-        return Ok(map);
-    }
-
-    let mut rdr = csv::Reader::from_path(&manifest_path)?;
-    for result in rdr.records() {
-        let record = result?;
-        if record.len() >= 2 {
-            let key = record[0].to_string();
-            let hash = record[1].to_string();
-            let json_path = cache_dir.join(format!("{}.json", hash));
-            if json_path.exists() {
-                map.insert(key, json_path);
-            }
-        }
-    }
-
-    info!("Loaded {} entries from cache manifest", map.len());
-    Ok(map)
-}
-
 /// Load the cache by checking for `{hash}.json` files matching the given addresses.
 ///
 /// This bypasses the `_manifest.csv` file entirely, making it robust against
@@ -120,13 +87,6 @@ pub fn clear_cache(cache_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Read a cached JSON response from a file path.
-pub fn read_cached_response(path: &Path) -> anyhow::Result<serde_json::Value> {
-    let contents = fs::read_to_string(path)?;
-    let val: serde_json::Value = serde_json::from_str(&contents)?;
-    Ok(val)
-}
-
 /// Simple CSV field escaping.
 fn csv_escape(s: &str) -> String {
     if s.contains(',') || s.contains('"') || s.contains('\n') {
@@ -164,76 +124,105 @@ mod tests {
         })
     }
 
-    // ── Round-trip: save then load ────────────────────────────────────
+    /// Read the manifest back with a real CSV reader, as a check that the
+    /// hand-rolled escaping round-trips.
+    fn manifest_rows(cache_dir: &Path) -> Vec<Vec<String>> {
+        let mut rdr = csv::Reader::from_path(cache_dir.join("_manifest.csv")).unwrap();
+        rdr.records()
+            .map(|r| r.unwrap().iter().map(String::from).collect())
+            .collect()
+    }
+
+    fn read_json(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    // ── save_response ─────────────────────────────────────────────────
 
     #[test]
-    fn round_trip_save_then_load() {
+    fn save_writes_json_and_manifest_row() {
         let tmp = TempDir::new().unwrap();
         let cache_dir = tmp.path().join("cache");
+        let resp = fake_google_response("OK", "12 Example Drive", -43.55, 172.60);
 
-        let key = "12 EXAMPLE DRIVE NORTHFIELD SAMPLETON 8024";
-        let hash = "abc123def456";
-        let raw = "12 Example Drive Northfield Sampleton 8024";
-        let resp = fake_google_response("OK", "12 Example Drive, Northfield, Sampleton 8024", -43.55, 172.60);
+        save_response(&cache_dir, "12 EXAMPLE DRIVE", "abc123", "12 Example Drive", &resp).unwrap();
 
-        save_response(&cache_dir, key, hash, raw, &resp).unwrap();
-
-        let loaded = load_cache(&cache_dir).unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert!(loaded.contains_key(key));
-
-        // JSON file is valid and matches what we saved
-        let json_path = loaded.get(key).unwrap();
-        let loaded_json = read_cached_response(json_path).unwrap();
-        assert_eq!(loaded_json["status"], "OK");
-        assert_eq!(loaded_json["results"][0]["geometry"]["location"]["lat"], -43.55);
+        let json = read_json(&cache_dir.join("abc123.json"));
+        assert_eq!(json["status"], "OK");
+        assert_eq!(json["results"][0]["geometry"]["location"]["lat"], -43.55);
+        assert_eq!(
+            manifest_rows(&cache_dir),
+            vec![vec!["12 EXAMPLE DRIVE", "abc123", "12 Example Drive"]]
+        );
     }
 
     #[test]
-    fn round_trip_multiple_entries() {
+    fn save_multiple_entries() {
         let tmp = TempDir::new().unwrap();
         let cache_dir = tmp.path().join("cache");
 
-        let entries = vec![
-            ("KEY_A", "hash_a", "Address A", fake_google_response("OK", "Address A, XX", -43.5, 172.6)),
-            ("KEY_B", "hash_b", "Address B", fake_google_response("OK", "Address B, XX", -43.6, 172.7)),
-            ("KEY_C", "hash_c", "Address C", fake_google_response("ZERO_RESULTS", "", 0.0, 0.0)),
-        ];
-
-        for (key, hash, raw, resp) in &entries {
-            save_response(&cache_dir, key, hash, raw, resp).unwrap();
+        for (key, hash) in [("KEY_A", "hash_a"), ("KEY_B", "hash_b"), ("KEY_C", "hash_c")] {
+            let resp = fake_google_response("OK", key, -43.5, 172.6);
+            save_response(&cache_dir, key, hash, key, &resp).unwrap();
         }
 
-        let loaded = load_cache(&cache_dir).unwrap();
-        assert_eq!(loaded.len(), 3);
-        assert!(loaded.contains_key("KEY_A"));
-        assert!(loaded.contains_key("KEY_B"));
-        assert!(loaded.contains_key("KEY_C"));
-    }
-
-    // ── Empty / missing cache ─────────────────────────────────────────
-
-    #[test]
-    fn load_empty_cache_returns_empty_map() {
-        let tmp = TempDir::new().unwrap();
-        let cache_dir = tmp.path().join("nonexistent_cache");
-
-        let loaded = load_cache(&cache_dir).unwrap();
-        assert!(loaded.is_empty());
+        assert_eq!(manifest_rows(&cache_dir).len(), 3);
+        for hash in ["hash_a", "hash_b", "hash_c"] {
+            assert!(cache_dir.join(format!("{hash}.json")).exists());
+        }
     }
 
     #[test]
-    fn load_cache_with_manifest_but_missing_json_skips_entry() {
+    fn save_address_with_commas_round_trips_through_manifest() {
         let tmp = TempDir::new().unwrap();
         let cache_dir = tmp.path().join("cache");
-        fs::create_dir_all(&cache_dir).unwrap();
+        let raw = "Unit 3, 4 Sample Way, Kingsford";
+        let key = "UNIT 3, 4 SAMPLE WAY, KINGSFORD";
+        let resp = fake_google_response("OK", raw, -43.55, 172.55);
 
-        // Write a manifest that references a non-existent JSON file
-        let manifest = cache_dir.join("_manifest.csv");
-        fs::write(&manifest, "dedup_key,hash,address_raw\nSOME KEY,missing_hash,Some Address\n").unwrap();
+        save_response(&cache_dir, key, "comma_hash", raw, &resp).unwrap();
 
-        let loaded = load_cache(&cache_dir).unwrap();
-        assert!(loaded.is_empty(), "Should skip entries whose JSON file is missing");
+        assert_eq!(manifest_rows(&cache_dir), vec![vec![key, "comma_hash", raw]]);
+    }
+
+    #[test]
+    fn save_address_with_quotes_round_trips_through_manifest() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let raw = r#"The "Warehouse" Store"#;
+        let key = r#"THE "WAREHOUSE" STORE"#;
+        let resp = fake_google_response("OK", raw, -43.5, 172.6);
+
+        save_response(&cache_dir, key, "quote_hash", raw, &resp).unwrap();
+
+        assert_eq!(manifest_rows(&cache_dir), vec![vec![key, "quote_hash", raw]]);
+    }
+
+    #[test]
+    fn duplicate_save_overwrites_json_and_appends_manifest() {
+        let tmp = TempDir::new().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let resp1 = fake_google_response("ZERO_RESULTS", "", 0.0, 0.0);
+        let resp2 = fake_google_response("OK", "Updated", -43.5, 172.6);
+
+        save_response(&cache_dir, "KEY", "same_hash", "raw", &resp1).unwrap();
+        save_response(&cache_dir, "KEY", "same_hash", "raw", &resp2).unwrap();
+
+        assert_eq!(read_json(&cache_dir.join("same_hash.json"))["status"], "OK");
+        assert_eq!(manifest_rows(&cache_dir).len(), 2, "manifest is append-only");
+    }
+
+    // ── load_cache_from_addresses ─────────────────────────────────────
+
+    #[test]
+    fn load_from_nonexistent_dir_is_empty() {
+        let tmp = TempDir::new().unwrap();
+        let addrs = vec![AddressInput {
+            address_raw: "x".into(),
+            address_clean: "x".into(),
+            dedup_key: "X".into(),
+        }];
+        assert!(load_cache_from_addresses(&addrs, &tmp.path().join("nope")).is_empty());
     }
 
     // ── clear_cache ───────────────────────────────────────────────────
@@ -242,21 +231,16 @@ mod tests {
     fn clear_cache_removes_all_entries() {
         let tmp = TempDir::new().unwrap();
         let cache_dir = tmp.path().join("cache");
-
-        // Save something first
         let resp = fake_google_response("OK", "Test", -43.5, 172.6);
         save_response(&cache_dir, "KEY", "hash", "raw", &resp).unwrap();
         assert!(cache_dir.join("hash.json").exists());
         assert!(cache_dir.join("_manifest.csv").exists());
 
-        // Clear
         clear_cache(&cache_dir).unwrap();
 
-        // Directory exists but is empty
         assert!(cache_dir.exists());
-        let loaded = load_cache(&cache_dir).unwrap();
-        assert!(loaded.is_empty());
         assert!(!cache_dir.join("hash.json").exists());
+        assert!(!cache_dir.join("_manifest.csv").exists());
     }
 
     #[test]
@@ -267,57 +251,6 @@ mod tests {
         assert!(!cache_dir.exists());
         clear_cache(&cache_dir).unwrap();
         assert!(cache_dir.exists());
-    }
-
-    // ── read_cached_response ──────────────────────────────────────────
-
-    #[test]
-    fn read_cached_response_returns_valid_json() {
-        let tmp = TempDir::new().unwrap();
-        let cache_dir = tmp.path().join("cache");
-
-        let resp = fake_google_response("OK", "17 Test St, Sampleton", -43.53, 172.63);
-        save_response(&cache_dir, "KEY", "myhash", "raw addr", &resp).unwrap();
-
-        let json_path = cache_dir.join("myhash.json");
-        let loaded = read_cached_response(&json_path).unwrap();
-        assert_eq!(loaded["status"], "OK");
-        assert_eq!(loaded["results"][0]["formatted_address"], "17 Test St, Sampleton");
-        assert_eq!(loaded["results"][0]["place_id"], "ChIJtest123");
-    }
-
-    // ── CSV escaping for addresses with special characters ────────────
-
-    #[test]
-    fn save_and_load_address_with_commas() {
-        let tmp = TempDir::new().unwrap();
-        let cache_dir = tmp.path().join("cache");
-
-        let raw = "Unit 3, 4 Sample Way, Kingsford";
-        let key = "UNIT 3, 4 SAMPLE WAY, KINGSFORD";
-        let resp = fake_google_response("OK", raw, -43.55, 172.55);
-
-        save_response(&cache_dir, key, "comma_hash", raw, &resp).unwrap();
-
-        let loaded = load_cache(&cache_dir).unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert!(loaded.contains_key(key), "Key with commas should round-trip through CSV");
-    }
-
-    #[test]
-    fn save_and_load_address_with_quotes() {
-        let tmp = TempDir::new().unwrap();
-        let cache_dir = tmp.path().join("cache");
-
-        let raw = r#"The "Warehouse" Store"#;
-        let key = r#"THE "WAREHOUSE" STORE"#;
-        let resp = fake_google_response("OK", raw, -43.5, 172.6);
-
-        save_response(&cache_dir, key, "quote_hash", raw, &resp).unwrap();
-
-        let loaded = load_cache(&cache_dir).unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert!(loaded.contains_key(key), "Key with quotes should round-trip through CSV");
     }
 
     // ── csv_escape unit tests ─────────────────────────────────────────
@@ -340,40 +273,5 @@ mod tests {
     #[test]
     fn csv_escape_string_with_newline() {
         assert_eq!(csv_escape("line1\nline2"), "\"line1\nline2\"");
-    }
-
-    // ── Idempotent saves ──────────────────────────────────────────────
-
-    #[test]
-    fn duplicate_save_overwrites_json_and_appends_manifest() {
-        let tmp = TempDir::new().unwrap();
-        let cache_dir = tmp.path().join("cache");
-
-        let resp1 = fake_google_response("ZERO_RESULTS", "", 0.0, 0.0);
-        let resp2 = fake_google_response("OK", "Updated", -43.5, 172.6);
-
-        save_response(&cache_dir, "KEY", "same_hash", "raw", &resp1).unwrap();
-        save_response(&cache_dir, "KEY", "same_hash", "raw", &resp2).unwrap();
-
-        // JSON file should contain the latest response
-        let json = read_cached_response(&cache_dir.join("same_hash.json")).unwrap();
-        assert_eq!(json["status"], "OK");
-
-        // Manifest will have two rows (append-only), but load_cache deduplicates by key
-        let loaded = load_cache(&cache_dir).unwrap();
-        assert_eq!(loaded.len(), 1);
-    }
-
-    // ── JSON file naming ──────────────────────────────────────────────
-
-    #[test]
-    fn json_file_uses_hash_as_filename() {
-        let tmp = TempDir::new().unwrap();
-        let cache_dir = tmp.path().join("cache");
-
-        let resp = fake_google_response("OK", "Test", -43.5, 172.6);
-        save_response(&cache_dir, "KEY", "deadbeef42", "raw", &resp).unwrap();
-
-        assert!(cache_dir.join("deadbeef42.json").exists());
     }
 }
