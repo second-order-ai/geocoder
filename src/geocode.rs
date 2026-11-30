@@ -255,7 +255,12 @@ impl GeocoderClient {
 
         let hash = cache_hash(&key, &self.params);
         if let Err(e) = cache::save_response(cache_dir, &key, &hash, &raw, &json, &self.params) {
-            error!("Failed to cache response for '{}': {}", clean, e);
+            // We paid for this answer and cannot keep it. Every further
+            // request would do the same, so stop.
+            let message = format!("could not write the cache: {e}");
+            if self.fatal.set(message.clone()).is_ok() {
+                error!("{} — stopping, no further request will be sent", message);
+            }
             return Outcome::Failed(Failure {
                 address_raw: raw,
                 status: "CACHE_WRITE_FAILED".to_string(),
@@ -495,6 +500,25 @@ mod tests {
         assert_eq!(summary.fatal.as_deref(), Some("OVER_DAILY_LIMIT: OVER_DAILY_LIMIT message"));
         assert_eq!((summary.failed.len(), summary.not_sent), (1, 19));
         assert_eq!(cached_files(tmp.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn a_cache_write_failure_stops_the_run() {
+        let (url, hits) = fake_server(|_, _| ok_body("x")).await;
+        let tmp = TempDir::new().unwrap();
+        // A file where the cache directory should be: create_dir_all fails.
+        let not_a_dir = tmp.path().join("cache");
+        std::fs::write(&not_a_dir, "").unwrap();
+
+        let summary = client(url, 1).geocode_batch(batch(10), &not_a_dir, None).await;
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "no more paid requests once saving fails");
+        let fatal = summary.fatal.expect("fatal");
+        assert!(fatal.contains("could not write the cache"), "{fatal}");
+        assert_eq!(summary.ok, 0, "an answer that was not saved is not counted as done");
+        assert_eq!(summary.failed.len(), 1);
+        assert_eq!(summary.failed[0].status, "CACHE_WRITE_FAILED");
+        assert_eq!(summary.not_sent, 9);
     }
 
     #[tokio::test]
