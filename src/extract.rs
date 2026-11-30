@@ -16,6 +16,7 @@ use parquet::arrow::ArrowWriter;
 use tracing::info;
 
 use crate::address::{clean_address, dedup_key, RequestParams};
+use crate::places;
 use crate::types::{AddressInput, GeocodedAddress, Row};
 
 /// Extract structured fields from cached JSON responses, for the rows of the
@@ -52,6 +53,53 @@ pub fn extract_geocoded(
             &geocoded_at(&json, &json_path),
             &json,
         ))
+    })
+}
+
+/// Extract the cached Places results for the rows of the input file, with the
+/// same columns as [`extract_geocoded`] (and `source` = `places`). The bounds
+/// column holds the search bias. `params` is the run-wide parameters
+/// (`places --country`).
+///
+/// An address is `OK` when its search found a place and that place's details
+/// are cached, `ZERO_RESULTS` when its search found none, and `NOT_CACHED`
+/// when either step is missing. Fields come from the first place found.
+pub fn extract_places(
+    rows: Vec<Row>,
+    cache_dir: &Path,
+    output_path: &Path,
+    params: &RequestParams,
+) -> anyhow::Result<Vec<GeocodedAddress>> {
+    let (search_dir, details_dir) = (places::search_dir(cache_dir), places::details_dir(cache_dir));
+    extract_rows(rows, "places", output_path, |a| {
+        let hash = a.cache_hash(params);
+        let Some(search) = places::read_cached(&search_dir, &hash) else {
+            return Ok(not_cached(a, hash));
+        };
+        let n_results = search["places"].as_array().map(|p| p.len() as i32).unwrap_or(0);
+        let mut parsed = GeocodedAddress {
+            geocode_status: "ZERO_RESULTS".to_string(),
+            geocoded_at: geocoded_at(&search, &search_dir.join(format!("{hash}.json"))),
+            n_results: Some(n_results),
+            ..not_cached(a, hash)
+        };
+        let Some(id) = places::found_ids(&search).first().copied() else {
+            return Ok(parsed);
+        };
+        let details_hash = places::details_hash(id);
+        let Some(place) = places::read_cached(&details_dir, &details_hash) else {
+            // Found, but its details are not fetched yet: not an answer.
+            return Ok(not_cached(a, parsed.cache_hash));
+        };
+        parsed.geocode_status = "OK".to_string();
+        parsed.geocoded_at = geocoded_at(&place, &details_dir.join(format!("{details_hash}.json")));
+        parsed.google_formatted_address = place["formattedAddress"].as_str().map(String::from);
+        parsed.latitude = place["location"]["latitude"].as_f64();
+        parsed.longitude = place["location"]["longitude"].as_f64();
+        parsed.place_id = place["id"].as_str().map(String::from);
+        parsed.result_types = join_types(&place["types"]);
+        fill_components(&mut parsed, &place["addressComponents"], "longText");
+        Ok(parsed)
     })
 }
 
@@ -129,8 +177,9 @@ fn geocoded_at(json: &serde_json::Value, path: &Path) -> String {
 }
 
 /// The long name of the first address component with the given type.
-fn component(result: &serde_json::Value, type_: &str) -> Option<String> {
-    result["address_components"]
+/// `long_key` is the name's key: `long_name` in Geocoding, `longText` in Places.
+fn component(components: &serde_json::Value, long_key: &str, type_: &str) -> Option<String> {
+    components
         .as_array()?
         .iter()
         .find(|c| {
@@ -138,8 +187,27 @@ fn component(result: &serde_json::Value, type_: &str) -> Option<String> {
                 .as_array()
                 .is_some_and(|t| t.iter().any(|t| t == type_))
         })
-        .and_then(|c| c["long_name"].as_str())
+        .and_then(|c| c[long_key].as_str())
         .map(String::from)
+}
+
+/// Fill the seven address component columns, parsed the same way for both sources.
+fn fill_components(parsed: &mut GeocodedAddress, components: &serde_json::Value, long_key: &str) {
+    let get = |type_| component(components, long_key, type_);
+    parsed.street_number = get("street_number");
+    parsed.route = get("route");
+    parsed.sublocality = get("sublocality");
+    parsed.locality = get("locality");
+    parsed.administrative_area_level_1 = get("administrative_area_level_1");
+    parsed.postal_code = get("postal_code");
+    parsed.country = get("country");
+}
+
+/// The types of a result, comma-joined.
+fn join_types(types: &serde_json::Value) -> Option<String> {
+    types
+        .as_array()
+        .map(|t| t.iter().filter_map(|t| t.as_str()).collect::<Vec<_>>().join(","))
 }
 
 /// Parse a Google Geocoding API JSON response into a GeocodedAddress.
@@ -174,16 +242,8 @@ fn parse_google_response(
         parsed.place_id = r["place_id"].as_str().map(String::from);
         // Google leaves partial_match out when the match is exact.
         parsed.partial_match = Some(r["partial_match"].as_bool().unwrap_or(false));
-        parsed.result_types = r["types"].as_array().map(|t| {
-            t.iter().filter_map(|t| t.as_str()).collect::<Vec<_>>().join(",")
-        });
-        parsed.street_number = component(r, "street_number");
-        parsed.route = component(r, "route");
-        parsed.sublocality = component(r, "sublocality");
-        parsed.locality = component(r, "locality");
-        parsed.administrative_area_level_1 = component(r, "administrative_area_level_1");
-        parsed.postal_code = component(r, "postal_code");
-        parsed.country = component(r, "country");
+        parsed.result_types = join_types(&r["types"]);
+        fill_components(&mut parsed, &r["address_components"], "long_name");
     }
 
     parsed
@@ -865,5 +925,87 @@ mod tests {
 
         assert_eq!(got[0].bounds.as_deref(), Some(WELLINGTON));
         assert_eq!(got[0].geocode_status, "OK");
+    }
+
+    // ── extract_places ────────────────────────────────────────────────
+
+    fn place_details() -> serde_json::Value {
+        json!({
+            "id": "ChIJplace",
+            "formattedAddress": "84 Queen St, Upper Hutt 5018, New Zealand",
+            "location": { "latitude": -41.12, "longitude": 175.07 },
+            "types": ["department_store", "store", "point_of_interest"],
+            "addressComponents": [
+                { "longText": "84", "shortText": "84", "types": ["street_number"] },
+                { "longText": "Queen Street", "shortText": "Queen St", "types": ["route"] },
+                { "longText": "Upper Hutt", "shortText": "Upper Hutt", "types": ["locality", "political"] },
+                { "longText": "Wellington", "shortText": "Wellington", "types": ["administrative_area_level_1", "political"] },
+                { "longText": "New Zealand", "shortText": "NZ", "types": ["country", "political"] },
+                { "longText": "5018", "shortText": "5018", "types": ["postal_code"] }
+            ]
+        })
+    }
+
+    /// Cache a search for `raw` (found `ids`) and, if given, the details of the first.
+    fn cache_places(cache_dir: &Path, raw: &str, bias: Option<&str>, ids: &[&str], details: Option<serde_json::Value>) {
+        let run = RequestParams::new(Some("NZ"));
+        let a = AddressInput {
+            address_raw: raw.into(),
+            address_clean: raw.into(),
+            dedup_key: dedup_key(raw),
+            bounds: bias.map(|b| b.parse().unwrap()),
+        };
+        let places: Vec<_> = ids.iter().map(|id| json!({ "id": id })).collect();
+        let body = if places.is_empty() { json!({}) } else { json!({ "places": places }) };
+        cache::save_response(&places::search_dir(cache_dir), &a.dedup_key, &a.cache_hash(&run), raw, &body, &a.params(&run)).unwrap();
+        if let Some(d) = details {
+            let id = ids[0];
+            cache::save_response(&places::details_dir(cache_dir), id, &places::details_hash(id), id, &d, &RequestParams::default()).unwrap();
+        }
+    }
+
+    fn places_rows(tmp: &Path, bias: Option<&str>, raws: &[&str]) -> Vec<GeocodedAddress> {
+        let rows = raws.iter().map(|r| Row { address_raw: r.to_string(), bounds: bias.map(|b| b.parse().unwrap()) }).collect();
+        extract_places(rows, &tmp.join("cache"), &tmp.join("out.parquet"), &RequestParams::new(Some("NZ"))).unwrap()
+    }
+
+    #[test]
+    fn extract_places_fills_the_geocoding_columns_from_the_details() {
+        let tmp = TempDir::new().unwrap();
+        cache_places(&tmp.path().join("cache"), "The Warehouse Upper Hutt", Some(WELLINGTON), &["ChIJplace", "ChIJother"], Some(place_details()));
+
+        let rows = places_rows(tmp.path(), Some(WELLINGTON), &["The Warehouse Upper Hutt"]);
+
+        let r = &rows[0];
+        assert_eq!((r.geocode_status.as_str(), r.source.as_str()), ("OK", "places"));
+        assert_eq!(r.bounds.as_deref(), Some(WELLINGTON));
+        assert_eq!((r.latitude, r.longitude), (Some(-41.12), Some(175.07)));
+        assert_eq!(r.google_formatted_address.as_deref(), Some("84 Queen St, Upper Hutt 5018, New Zealand"));
+        assert_eq!(r.place_id.as_deref(), Some("ChIJplace"), "the first place, not the second");
+        assert_eq!(r.result_types.as_deref(), Some("department_store,store,point_of_interest"));
+        assert_eq!(r.n_results, Some(2), "how many places the search returned");
+        assert_eq!((r.location_type.as_deref(), r.partial_match), (None, None));
+        assert_eq!(r.street_number.as_deref(), Some("84"));
+        assert_eq!(r.route.as_deref(), Some("Queen Street"), "long text, not short");
+        assert_eq!(r.locality.as_deref(), Some("Upper Hutt"));
+        assert_eq!(r.administrative_area_level_1.as_deref(), Some("Wellington"));
+        assert_eq!((r.postal_code.as_deref(), r.country.as_deref()), (Some("5018"), Some("New Zealand")));
+        assert!(r.sublocality.is_none());
+        assert!(!r.geocoded_at.is_empty());
+        assert_eq!(read_parquet(&tmp.path().join("out.parquet")).unwrap(), rows);
+    }
+
+    #[test]
+    fn extract_places_marks_empty_searches_zero_results_and_gaps_not_cached() {
+        let tmp = TempDir::new().unwrap();
+        let cache = tmp.path().join("cache");
+        cache_places(&cache, "Nowhere Ltd", None, &[], None);
+        cache_places(&cache, "Found No Details", None, &["ChIJnodetails"], None);
+
+        let rows = places_rows(tmp.path(), None, &["Nowhere Ltd", "Found No Details", "Never Searched"]);
+
+        let got: Vec<_> = rows.iter().map(|r| (r.geocode_status.as_str(), r.n_results, r.place_id.as_deref())).collect();
+        assert_eq!(got, [("ZERO_RESULTS", Some(0), None), ("NOT_CACHED", None, None), ("NOT_CACHED", None, None)]);
+        assert!(rows.iter().all(|r| r.source == "places" && r.latitude.is_none()));
     }
 }
