@@ -5,6 +5,8 @@ use std::time::Duration;
 use futures::stream::{self, StreamExt};
 use reqwest::Client;
 use serde_json::Value;
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 use crate::address::{cache_hash, RequestParams};
@@ -55,6 +57,12 @@ pub struct GeocoderClient {
     params: RequestParams,
     client: Client,
     concurrency: usize,
+    /// Minimum gap between two requests: one second divided by the QPS limit.
+    min_gap: Duration,
+    /// Earliest time the next request may be sent. Each request claims the
+    /// slot and moves it on by `min_gap`, so requests leave evenly spaced
+    /// however many are waiting.
+    next_slot: Mutex<Instant>,
     base_url: String,
     /// First retry waits twice this, then four times, and so on.
     retry_base: Duration,
@@ -88,7 +96,9 @@ impl GeocoderClient {
     /// Create a new geocoder client.
     ///
     /// `concurrency` (at least 1) is the max number of requests in flight.
-    pub fn new(api_key: String, concurrency: usize, country: Option<String>) -> Self {
+    /// `qps` (at least 1) is the max number of requests started per second;
+    /// Google's default limit is 50.
+    pub fn new(api_key: String, concurrency: usize, qps: u32, country: Option<String>) -> Self {
         Self {
             api_key,
             params: RequestParams::new(country.as_deref()),
@@ -97,6 +107,8 @@ impl GeocoderClient {
                 .build()
                 .expect("failed to build HTTP client"),
             concurrency,
+            min_gap: Duration::from_secs(1) / qps,
+            next_slot: Mutex::new(Instant::now()),
             base_url: GOOGLE_GEOCODE_URL.to_string(),
             retry_base: Duration::from_millis(500),
             denied: OnceLock::new(),
@@ -117,6 +129,17 @@ impl GeocoderClient {
         self
     }
 
+    /// Wait for this request's turn under the QPS limit.
+    async fn wait_for_slot(&self) {
+        let slot = {
+            let mut next = self.next_slot.lock().await;
+            let slot = (*next).max(Instant::now());
+            *next = slot + self.min_gap;
+            slot
+        };
+        tokio::time::sleep_until(slot).await;
+    }
+
     /// Geocode a single address via the Google Maps Geocoding API.
     ///
     /// Returns the full raw JSON response from Google, or `None` when the run
@@ -135,6 +158,12 @@ impl GeocoderClient {
         let max_retries = 3u32;
 
         loop {
+            if self.denied.get().is_some() {
+                return Ok(None);
+            }
+            // Every request counts against the limit, retries included. The
+            // wait can be long, so look again before sending.
+            self.wait_for_slot().await;
             if self.denied.get().is_some() {
                 return Ok(None);
             }
@@ -254,8 +283,8 @@ impl GeocoderClient {
         }
 
         info!(
-            "Starting batch geocoding: {} addresses (concurrency {})",
-            total, self.concurrency
+            "Starting batch geocoding: {} addresses (concurrency {}, at most {:?} between requests)",
+            total, self.concurrency, self.min_gap
         );
 
         let mut outcomes = stream::iter(addresses.into_iter().take(total))
@@ -362,7 +391,7 @@ mod tests {
     }
 
     fn client(base_url: String, concurrency: usize) -> GeocoderClient {
-        GeocoderClient::new("test-key".to_string(), concurrency, Some("NZ".to_string()))
+        GeocoderClient::new("test-key".to_string(), concurrency, 1000, Some("NZ".to_string()))
             .with_base_url(base_url)
             .with_retry_base(Duration::from_millis(1))
     }
@@ -485,7 +514,7 @@ mod tests {
     #[tokio::test]
     async fn a_transport_error_does_not_leak_the_api_key() {
         // Nothing listens on port 1, so the request fails before any response.
-        let c = GeocoderClient::new("SECRET-KEY".to_string(), 1, None)
+        let c = GeocoderClient::new("SECRET-KEY".to_string(), 1, 1000, None)
             .with_base_url("http://127.0.0.1:1/geocode".to_string());
         let tmp = TempDir::new().unwrap();
 
@@ -497,8 +526,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn qps_spaces_requests_even_with_spare_concurrency() {
+        let (url, hits) = fake_server(|_, _| ok_body("x")).await;
+        let tmp = TempDir::new().unwrap();
+        // 20 per second is one every 50 ms, so five requests need 4 gaps.
+        let c = GeocoderClient::new("test-key".to_string(), 5, 20, None).with_base_url(url);
+
+        let started = std::time::Instant::now();
+        let summary = c.geocode_batch(batch(5), tmp.path(), None).await;
+
+        assert_eq!(summary.ok, 5);
+        assert_eq!(hits.load(Ordering::SeqCst), 5);
+        assert!(started.elapsed() >= Duration::from_millis(190), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn retries_count_against_the_qps_limit() {
+        let (url, hits) = fake_server(|n, _| if n < 2 { status_body("UNKNOWN_ERROR") } else { ok_body("x") }).await;
+        let tmp = TempDir::new().unwrap();
+        let c = GeocoderClient::new("test-key".to_string(), 1, 20, None)
+            .with_base_url(url)
+            .with_retry_base(Duration::from_millis(1));
+
+        let started = std::time::Instant::now();
+        let summary = c.geocode_batch(batch(1), tmp.path(), None).await;
+
+        assert_eq!(summary.ok, 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert!(started.elapsed() >= Duration::from_millis(90), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
     async fn geocode_batch_empty_input() {
-        let c = GeocoderClient::new("test-key".to_string(), 5, Some("NZ".to_string()));
+        let c = GeocoderClient::new("test-key".to_string(), 5, 1000, Some("NZ".to_string()));
         let summary = c.geocode_batch(vec![], Path::new("/nonexistent"), None).await;
         assert_eq!((summary.ok, summary.zero, summary.failed.len(), summary.not_sent), (0, 0, 0, 0));
     }

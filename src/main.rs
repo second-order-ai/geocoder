@@ -40,6 +40,10 @@ enum Commands {
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
         concurrency: u32,
 
+        /// Max requests started per second. Google's default limit is 50.
+        #[arg(long, default_value_t = 40, value_parser = clap::value_parser!(u32).range(1..))]
+        qps: u32,
+
         /// Max API requests to make (for testing; 0 = unlimited)
         #[arg(long, default_value_t = 0)]
         max_requests: usize,
@@ -99,11 +103,12 @@ async fn main() -> anyhow::Result<()> {
             input,
             cache_dir,
             concurrency,
+            qps,
             max_requests,
             country,
             dry_run,
         } => {
-            cmd_geocode(input, cache_dir, concurrency, max_requests, country, dry_run).await?;
+            cmd_geocode(input, cache_dir, concurrency, qps, max_requests, country, dry_run).await?;
         }
         Commands::Extract { input, cache_dir, output, country } => {
             cmd_extract(input, cache_dir, output, country)?;
@@ -172,6 +177,7 @@ async fn cmd_geocode(
     input: PathBuf,
     cache_dir: PathBuf,
     concurrency: u32,
+    qps: u32,
     max_requests: usize,
     country: Option<String>,
     dry_run: bool,
@@ -233,7 +239,7 @@ async fn cmd_geocode(
         .collect();
 
     // Geocode via the batch method
-    let client = geocode::GeocoderClient::new(api_key, concurrency as usize, country);
+    let client = geocode::GeocoderClient::new(api_key, concurrency as usize, qps, country);
     let max_req = if max_requests > 0 { Some(max_requests) } else { None };
     let summary = client.geocode_batch(batch_input, &cache_dir, max_req).await;
 
