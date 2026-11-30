@@ -14,12 +14,12 @@ use sha2::{Digest, Sha256};
 /// case-insensitive comparison.
 pub fn clean_address(raw: &str) -> String {
     // Replace control whitespace characters with spaces
-    let s = raw.replace('\n', " ").replace('\r', " ").replace('\t', " ");
+    let s = raw.replace(['\n', '\r', '\t'], " ");
     // Collapse multiple whitespace into single spaces and trim
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     // Repeatedly strip trailing punctuation (handles ",." or ",-" etc.)
     let s = s
-        .trim_end_matches(|c: char| matches!(c, ',' | '.' | '-' | ';'))
+        .trim_end_matches([',', '.', '-', ';'])
         .trim()
         .to_string();
     s

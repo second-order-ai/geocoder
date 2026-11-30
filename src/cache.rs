@@ -37,20 +37,17 @@ pub fn load_cache_from_addresses(
     for addr in addresses {
         let hash = cache_hash(&addr.dedup_key, params);
         let json_path = cache_dir.join(format!("{}.json", hash));
-        match fs::read_to_string(&json_path) {
-            Ok(text) => {
-                // Earlier versions cached every response. An error response
-                // (or an unreadable file) is not an answer: fetch it again.
-                let status = serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .and_then(|v| v["status"].as_str().map(String::from));
-                if status.as_deref().is_some_and(is_cacheable_status) {
-                    map.insert(addr.dedup_key.clone(), json_path);
-                } else {
-                    stale += 1;
-                }
+        if let Ok(text) = fs::read_to_string(&json_path) {
+            // Earlier versions cached every response. An error response
+            // (or an unreadable file) is not an answer: fetch it again.
+            let status = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v["status"].as_str().map(String::from));
+            if status.as_deref().is_some_and(is_cacheable_status) {
+                map.insert(addr.dedup_key.clone(), json_path);
+            } else {
+                stale += 1;
             }
-            Err(_) => {}
         }
     }
 
@@ -292,7 +289,7 @@ mod tests {
         save_response(&cache_dir, &a.dedup_key, &cache_hash(&a.dedup_key, &nz), &a.address_raw, &resp, &nz)
             .unwrap();
 
-        let found = |p: &RequestParams| load_cache_from_addresses(&[a.clone()], &cache_dir, p).len();
+        let found = |p: &RequestParams| load_cache_from_addresses(std::slice::from_ref(&a), &cache_dir, p).len();
         assert_eq!(found(&nz), 1);
         assert_eq!(found(&RequestParams::new(None)), 0, "NZ entry must not answer a global run");
         assert_eq!(found(&RequestParams::new(Some("SG"))), 0);

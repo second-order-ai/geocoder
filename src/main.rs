@@ -24,48 +24,52 @@ struct Cli {
     command: Commands,
 }
 
+/// Options of the `geocode` command.
+#[derive(clap::Args)]
+struct GeocodeArgs {
+    /// Input addresses: a .csv or .parquet file, chosen by extension
+    #[arg(short, long, default_value = "data/04_feature/addresses_to_geocode.csv")]
+    input: PathBuf,
+
+    /// Name of the column holding the address
+    #[arg(long, default_value = "address_raw")]
+    address_column: String,
+
+    /// Cache directory for JSON responses
+    #[arg(short, long, default_value = "data/04_feature/geocode_cache")]
+    cache_dir: PathBuf,
+
+    /// Max concurrent API requests
+    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
+    concurrency: u32,
+
+    /// Max requests started per second. Google's default limit is 50.
+    #[arg(long, default_value_t = 40, value_parser = clap::value_parser!(u32).range(1..))]
+    qps: u32,
+
+    /// Max API requests to make (for testing; 0 = unlimited)
+    #[arg(long, default_value_t = 0)]
+    max_requests: usize,
+
+    /// ISO 3166-1 alpha-2 country code to bias and filter results, e.g.
+    /// NZ, SG. Omit to search globally. Also settable as GEOCODER_COUNTRY.
+    #[arg(long, env = "GEOCODER_COUNTRY")]
+    country: Option<String>,
+
+    /// Show the counts and the estimated cost without making API calls
+    #[arg(long)]
+    dry_run: bool,
+
+    /// With --dry-run, list every address that would be geocoded
+    /// (otherwise the first 20)
+    #[arg(long)]
+    verbose: bool,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Geocode addresses: fetch from Google API, save full JSON to cache
-    Geocode {
-        /// Input addresses: a .csv or .parquet file, chosen by extension
-        #[arg(short, long, default_value = "data/04_feature/addresses_to_geocode.csv")]
-        input: PathBuf,
-
-        /// Name of the column holding the address
-        #[arg(long, default_value = "address_raw")]
-        address_column: String,
-
-        /// Cache directory for JSON responses
-        #[arg(short, long, default_value = "data/04_feature/geocode_cache")]
-        cache_dir: PathBuf,
-
-        /// Max concurrent API requests
-        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
-        concurrency: u32,
-
-        /// Max requests started per second. Google's default limit is 50.
-        #[arg(long, default_value_t = 40, value_parser = clap::value_parser!(u32).range(1..))]
-        qps: u32,
-
-        /// Max API requests to make (for testing; 0 = unlimited)
-        #[arg(long, default_value_t = 0)]
-        max_requests: usize,
-
-        /// ISO 3166-1 alpha-2 country code to bias and filter results, e.g.
-        /// NZ, SG. Omit to search globally. Also settable as GEOCODER_COUNTRY.
-        #[arg(long, env = "GEOCODER_COUNTRY")]
-        country: Option<String>,
-
-        /// Show the counts and the estimated cost without making API calls
-        #[arg(long)]
-        dry_run: bool,
-
-        /// With --dry-run, list every address that would be geocoded
-        /// (otherwise the first 20)
-        #[arg(long)]
-        verbose: bool,
-    },
+    Geocode(GeocodeArgs),
 
     /// Extract fields from cached JSON responses into a Parquet file
     Extract {
@@ -112,18 +116,8 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Geocode {
-            input,
-            address_column,
-            cache_dir,
-            concurrency,
-            qps,
-            max_requests,
-            country,
-            dry_run,
-            verbose,
-        } => {
-            cmd_geocode(input, address_column, cache_dir, concurrency, qps, max_requests, country, dry_run, verbose).await?;
+        Commands::Geocode(args) => {
+            cmd_geocode(args).await?;
         }
         Commands::Extract { input, address_column, cache_dir, output, country } => {
             cmd_extract(input, address_column, cache_dir, output, country)?;
@@ -175,17 +169,18 @@ fn address_listing(addresses: &[&str], verbose: bool) -> Vec<String> {
     lines
 }
 
-async fn cmd_geocode(
-    input: PathBuf,
-    address_column: String,
-    cache_dir: PathBuf,
-    concurrency: u32,
-    qps: u32,
-    max_requests: usize,
-    country: Option<String>,
-    dry_run: bool,
-    verbose: bool,
-) -> anyhow::Result<()> {
+async fn cmd_geocode(args: GeocodeArgs) -> anyhow::Result<()> {
+    let GeocodeArgs {
+        input,
+        address_column,
+        cache_dir,
+        concurrency,
+        qps,
+        max_requests,
+        country,
+        dry_run,
+        verbose,
+    } = args;
     // Read and dedup addresses
     let addresses = input::dedup_addresses(input::read_addresses(&input, &address_column)?);
     info!("Read {} unique addresses from {}", addresses.len(), input.display());
