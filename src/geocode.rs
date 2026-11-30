@@ -14,6 +14,19 @@ use crate::cache;
 
 const GOOGLE_GEOCODE_URL: &str = "https://maps.googleapis.com/maps/api/geocode/json";
 
+/// Statuses that block the whole run rather than one address, so the run
+/// stops at the first one.
+///
+/// Per https://developers.google.com/maps/documentation/geocoding/requests-geocoding
+/// (status codes): `REQUEST_DENIED` means the request was denied, and
+/// `OVER_DAILY_LIMIT` covers a missing or invalid key, billing not enabled, a
+/// self-imposed usage cap reached, or an invalid payment method. Every
+/// further request would fail the same way. `OVER_QUERY_LIMIT` is a quota
+/// that clears, so it is retried instead; it is the only other quota status.
+fn is_fatal_status(status: &str) -> bool {
+    matches!(status, "REQUEST_DENIED" | "OVER_DAILY_LIMIT")
+}
+
 /// An address that was sent (or tried) and has no cache entry afterwards.
 #[derive(Debug)]
 pub struct Failure {
@@ -36,8 +49,9 @@ pub struct BatchSummary {
     pub failed: Vec<Failure>,
     /// Never sent, because the run stopped after REQUEST_DENIED.
     pub not_sent: usize,
-    /// The error message of the first REQUEST_DENIED, if one came back.
-    pub denied: Option<String>,
+    /// Why the run stopped early, if it did: the first fatal status and its
+    /// message (see [`is_fatal_status`]).
+    pub fatal: Option<String>,
 }
 
 /// Google Maps Geocoding API client with concurrency control.
@@ -66,9 +80,9 @@ pub struct GeocoderClient {
     base_url: String,
     /// First retry waits twice this, then four times, and so on.
     retry_base: Duration,
-    /// Set by the first REQUEST_DENIED. A rejected key is not a per-address
-    /// problem, so once set no further request is sent.
-    denied: OnceLock<String>,
+    /// Set by the first fatal response. These are problems with the whole run,
+    /// not with one address, so once set no further request is sent.
+    fatal: OnceLock<String>,
 }
 
 /// Build the Geocoding API request URL.
@@ -111,7 +125,7 @@ impl GeocoderClient {
             next_slot: Mutex::new(Instant::now()),
             base_url: GOOGLE_GEOCODE_URL.to_string(),
             retry_base: Duration::from_millis(500),
-            denied: OnceLock::new(),
+            fatal: OnceLock::new(),
         }
     }
 
@@ -158,13 +172,13 @@ impl GeocoderClient {
         let max_retries = 3u32;
 
         loop {
-            if self.denied.get().is_some() {
+            if self.fatal.get().is_some() {
                 return Ok(None);
             }
             // Every request counts against the limit, retries included. The
             // wait can be long, so look again before sending.
             self.wait_for_slot().await;
-            if self.denied.get().is_some() {
+            if self.fatal.get().is_some() {
                 return Ok(None);
             }
             debug!("Geocoding: {}", address);
@@ -192,10 +206,10 @@ impl GeocoderClient {
                     );
                     tokio::time::sleep(backoff).await;
                 }
-                "REQUEST_DENIED" => {
-                    let message = json["error_message"].as_str().unwrap_or("REQUEST_DENIED");
-                    if self.denied.set(message.to_string()).is_ok() {
-                        error!("REQUEST_DENIED: {} — stopping, check your API key", message);
+                status if is_fatal_status(status) => {
+                    let message = json["error_message"].as_str().unwrap_or("(no message)");
+                    if self.fatal.set(format!("{status}: {message}")).is_ok() {
+                        error!("{}: {} — stopping, no further request will be sent", status, message);
                     }
                     return Ok(Some(json));
                 }
@@ -312,7 +326,7 @@ impl GeocoderClient {
             }
         }
 
-        summary.denied = self.denied.get().cloned();
+        summary.fatal = self.fatal.get().cloned();
         summary
     }
 }
@@ -453,7 +467,7 @@ mod tests {
         assert_eq!(statuses, ["INVALID_REQUEST", "OVER_QUERY_LIMIT", "UNKNOWN_ERROR"]);
         assert_eq!(summary.failed.iter().find(|f| f.status == "INVALID_REQUEST").unwrap().address_raw, "raw0");
         assert_eq!(cached_files(tmp.path()), 0, "errors must not be cached");
-        assert!(summary.denied.is_none());
+        assert!(summary.fatal.is_none());
     }
 
     #[tokio::test]
@@ -464,10 +478,34 @@ mod tests {
         let summary = client(url, 1).geocode_batch(batch(20), tmp.path(), None).await;
 
         assert_eq!(hits.load(Ordering::SeqCst), 1, "no request after the first denial");
-        assert_eq!(summary.denied.as_deref(), Some("REQUEST_DENIED message"));
+        assert_eq!(summary.fatal.as_deref(), Some("REQUEST_DENIED: REQUEST_DENIED message"));
         assert_eq!(summary.failed.len(), 1);
         assert_eq!(summary.not_sent, 19);
         assert_eq!(cached_files(tmp.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn over_daily_limit_stops_the_run_like_request_denied() {
+        let (url, hits) = fake_server(|_, _| status_body("OVER_DAILY_LIMIT")).await;
+        let tmp = TempDir::new().unwrap();
+
+        let summary = client(url, 1).geocode_batch(batch(20), tmp.path(), None).await;
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "no retries and no further requests");
+        assert_eq!(summary.fatal.as_deref(), Some("OVER_DAILY_LIMIT: OVER_DAILY_LIMIT message"));
+        assert_eq!((summary.failed.len(), summary.not_sent), (1, 19));
+        assert_eq!(cached_files(tmp.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn over_query_limit_is_not_fatal() {
+        let (url, _) = fake_server(|_, _| status_body("OVER_QUERY_LIMIT")).await;
+        let tmp = TempDir::new().unwrap();
+
+        let summary = client(url, 1).geocode_batch(batch(2), tmp.path(), None).await;
+
+        assert!(summary.fatal.is_none());
+        assert_eq!(summary.failed.len(), 2, "both tried, both gave up after retries");
     }
 
     #[tokio::test]
@@ -478,7 +516,7 @@ mod tests {
         let summary = client(url, 3).geocode_batch(batch(50), tmp.path(), None).await;
 
         assert!(hits.load(Ordering::SeqCst) <= 3, "hits: {}", hits.load(Ordering::SeqCst));
-        assert!(summary.denied.is_some());
+        assert!(summary.fatal.is_some());
         assert_eq!(summary.failed.len() + summary.not_sent, 50);
     }
 

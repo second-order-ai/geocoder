@@ -265,9 +265,9 @@ async fn cmd_geocode(args: GeocodeArgs) -> anyhow::Result<()> {
         }
     }
 
-    if let Some(message) = summary.denied {
+    if let Some(message) = summary.fatal {
         anyhow::bail!(
-            "REQUEST_DENIED: {} (stopped; {} addresses not sent)",
+            "{} (run stopped; {} addresses not sent)",
             message,
             summary.not_sent
         );
